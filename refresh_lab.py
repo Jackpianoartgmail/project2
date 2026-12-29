@@ -115,6 +115,15 @@ def parse_args(argv=None):
         help="Use an existing backend at this URL instead of building/starting "
         "one. (Also honours the GOTIKTOKLIVE_API env var.)",
     )
+    parser.add_argument(
+        "--both",
+        action="store_true",
+        help="Pull BuzzCast AND TikTok in parallel, each into its own "
+        "database (history.sqlite3 + history_tiktok.sqlite3). Mirrors the "
+        "main app. Reports both sources so you can confirm the parallel "
+        "derive adds no slowdown (each source uses a separate SQLite file "
+        "in WAL mode, so no lock contention).",
+    )
     return parser.parse_args(argv)
 
 
@@ -232,6 +241,69 @@ def print_record(record):
     )
 
 
+def run_pull_both(backend, histories, max_pages, blacklist, index):
+    """Pull both sources in parallel, each into its own HistoryStore.
+
+    Mirrors the app: two worker threads, separate SQLite files (WAL
+    mode), so the derive stages run concurrently with no lock
+    contention. Returns a combined record with per-source detail.
+    """
+    import threading
+
+    sources = (SOURCE_BUZZCAST, SOURCE_TIKTOK)
+    results = {}
+
+    def worker(source):
+        history = histories[source]
+        if history is None:
+            results[source] = {
+                "iter": index, "failure": "no history store for " + source,
+                "total_s": 0.0,
+            }
+            return
+        results[source] = run_pull(
+            backend, history, source, max_pages, blacklist, index
+        )
+
+    threads = []
+    for source in sources:
+        t = threading.Thread(target=worker, args=(source,), daemon=True)
+        threads.append(t)
+        t.start()
+    for t in threads:
+        t.join()
+
+    # Combine into one record for the summary.
+    bc = results.get(SOURCE_BUZZCAST, {})
+    tk = results.get(SOURCE_TIKTOK, {})
+    combined = {
+        "iter": index,
+        "buzzcast": bc,
+        "tiktok": tk,
+        "wall_s": max(bc.get("total_s", 0), tk.get("total_s", 0)),
+        "both_ok": all("failure" not in r for r in (bc, tk) if r),
+    }
+    return combined
+
+
+def print_pull_both(record):
+    bc = record.get("buzzcast", {})
+    tk = record.get("tiktok", {})
+    def line(tag, r):
+        if "failure" in r:
+            return f"    {tag}: FAILED - {r.get('failure', '')[:80]}"
+        return (
+            f"    {tag}: pull={r.get('pull_s', 0):.2f}s "
+            f"derive={r.get('derive_s', 0):.2f}s "
+            f"streams={r.get('streams', 0)} rows={r.get('rows', 0)} "
+            f"alerts={r.get('alerts', 0)} "
+            f"cache={r.get('cache_hits', 0)}hit/{r.get('cache_misses', 0)}miss"
+        )
+    print(f"[iter {record['iter']}] (parallel, wall={record['wall_s']:.2f}s)", flush=True)
+    print(line("BuzzCast", bc), flush=True)
+    print(line("TikTok ", tk), flush=True)
+
+
 def print_summary(records, source, max_pages, blacklist, cache_on):
     successes = [r for r in records if "failure" not in r]
     failures = [r for r in records if "failure" in r]
@@ -272,6 +344,48 @@ def print_summary(records, source, max_pages, blacklist, cache_on):
     print("-" * 63)
 
 
+def _print_summary_both(records, max_pages, blacklist, cache_on):
+    successes = [r for r in records if r.get("both_ok")]
+    failures = [r for r in records if not r.get("both_ok")]
+    print("\n[SUMMARY] " + "-" * 56)
+    print(
+        f"sources=BuzzCast+TikTok (parallel) max_pages={max_pages} "
+        f"blacklist={'on' if blacklist else 'off'} "
+        f"cache={'on' if cache_on else 'off'}"
+    )
+    print(f"runs: {len(successes)} ok / {len(failures)} failed")
+
+    def stat(tag, key):
+        vals = [r[tag].get(key, 0) for r in successes if tag in r]
+        if not vals:
+            return "n/a"
+        return (
+            f"min={min(vals):.2f} max={max(vals):.2f} "
+            f"mean={statistics.mean(vals):.2f} med={statistics.median(vals):.2f}"
+        )
+
+    print(f"wall clock   : {stat('wall', 'wall_s')}")
+    print(f"BuzzCast pull: {stat('buzzcast', 'pull_s')}")
+    print(f"BuzzCast derive: {stat('buzzcast', 'derive_s')}")
+    print(f"TikTok pull  : {stat('tiktok', 'pull_s')}")
+    print(f"TikTok derive: {stat('tiktok', 'derive_s')}")
+
+    last = successes[-1] if successes else {}
+    bc = last.get("buzzcast", {})
+    tk = last.get("tiktok", {})
+    print(
+        f"last pull    : BuzzCast streams={bc.get('streams',0)} rows={bc.get('rows',0)} "
+        f"| TikTok streams={tk.get('streams',0)} rows={tk.get('rows',0)}"
+    )
+    bc_hits = sum(r.get("buzzcast", {}).get("cache_hits", 0) for r in successes)
+    bc_miss = sum(r.get("buzzcast", {}).get("cache_misses", 0) for r in successes)
+    tk_hits = sum(r.get("tiktok", {}).get("cache_hits", 0) for r in successes)
+    tk_miss = sum(r.get("tiktok", {}).get("cache_misses", 0) for r in successes)
+    print(f"BuzzCast cache: {bc_hits} hits / {bc_miss} misses")
+    print(f"TikTok  cache: {tk_hits} hits / {tk_miss} misses")
+    print("-" * 63)
+
+
 def main(argv=None):
     args = parse_args(argv)
     if args.iterations < 1:
@@ -297,32 +411,62 @@ def main(argv=None):
     # the SCHEMA_V4 migration (covering index) on first connect.
     report_index(db_path)
     history.use_window_cache = not args.no_cache
-    print(
-        f"[LAB] running {args.iterations} pull(s), source={args.source}, "
-        f"max_pages={args.max_pages}, cache={'on' if history.use_window_cache else 'off'}",
-        flush=True,
-    )
 
     records = []
     try:
-        for index in range(1, args.iterations + 1):
-            record = run_pull(
-                backend,
-                history,
-                args.source,
-                args.max_pages,
-                args.blacklist,
-                index,
+        if args.both:
+            # Dual-source parallel mode: build a separate HistoryStore
+            # per source, mirroring the main app.
+            base_dir = app_data_directory()
+            histories = {
+                SOURCE_BUZZCAST: HistoryStore(base_dir / "history.sqlite3"),
+                SOURCE_TIKTOK: HistoryStore(base_dir / "history_tiktok.sqlite3"),
+            }
+            for source, store in histories.items():
+                store.use_window_cache = not args.no_cache
+                report_index(base_dir / (
+                    "history.sqlite3" if source == SOURCE_BUZZCAST
+                    else "history_tiktok.sqlite3"
+                ))
+            print(
+                f"[LAB] running {args.iterations} parallel pull(s), "
+                f"sources=BuzzCast+TikTok, max_pages={args.max_pages}, "
+                f"cache={'on' if not args.no_cache else 'off'}",
+                flush=True,
             )
-            records.append(record)
-            print_record(record)
-            if index < args.iterations and args.interval > 0:
-                time.sleep(args.interval)
+            for index in range(1, args.iterations + 1):
+                record = run_pull_both(
+                    backend, histories, args.max_pages, args.blacklist, index
+                )
+                records.append(record)
+                print_pull_both(record)
+                if index < args.iterations and args.interval > 0:
+                    time.sleep(args.interval)
+            _print_summary_both(records, args.max_pages, args.blacklist,
+                               not args.no_cache)
+        else:
+            print(
+                f"[LAB] running {args.iterations} pull(s), source={args.source}, "
+                f"max_pages={args.max_pages}, cache={'on' if history.use_window_cache else 'off'}",
+                flush=True,
+            )
+            for index in range(1, args.iterations + 1):
+                record = run_pull(
+                    backend,
+                    history,
+                    args.source,
+                    args.max_pages,
+                    args.blacklist,
+                    index,
+                )
+                records.append(record)
+                print_record(record)
+                if index < args.iterations and args.interval > 0:
+                    time.sleep(args.interval)
+            print_summary(records, args.source, args.max_pages, args.blacklist,
+                          history.use_window_cache)
     finally:
         backend.close()
-
-    print_summary(records, args.source, args.max_pages, args.blacklist,
-                  history.use_window_cache)
     # Keep a temp DB around only if it was created for this run; the user
     # may want to inspect it. Mention it so it is not lost silently.
     if db_path.name.startswith("refresh_lab_"):
