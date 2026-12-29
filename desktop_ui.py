@@ -66,6 +66,11 @@ RARITY_VIOLET = "#d35aff"
 # with no positive growth. These are still rare/important, so they get
 # their own colour instead of falling back to gold.
 RARITY_CYAN = "#2fd4e0"
+# Green for Early Rocket streams shown via the Early Rocket checkbox.
+# An Early Rocket is an alert type: a young stream (age <= 10 min) that
+# hits viewer thresholds with rare signals. These are pulled into the
+# main Rising UI and coloured green regardless of their rarity band.
+EARLY_ROCKET_GREEN = "#5fe37a"
 # Maps each rarity colour to the Treeview tag name that carries it.
 # rarity_band() returns a colour; the tag applied to a row must be the
 # tag NAME registered via tag_configure, not the colour string itself.
@@ -677,12 +682,13 @@ class HistoryStore:
                 )
                 alerts.extend(self._alerts(db, features, assessment, item, startup))
                 latest = db.execute(
-                    "SELECT reason FROM alerts WHERE session_id=? ORDER BY id DESC LIMIT 1", (session["id"],)
+                    "SELECT alert_type, reason FROM alerts WHERE session_id=? ORDER BY id DESC LIMIT 1", (session["id"],)
                 ).fetchone()
                 rows[item["room_id"]] = {
                     "features": features,
                     "assessment": assessment,
                     "reason": latest["reason"] if latest else None,
+                    "alert_type": latest["alert_type"] if latest else None,
                 }
                 touched.add(session["id"])
             for session in db.execute(
@@ -1430,6 +1436,9 @@ class DesktopMonitor:
         # (gold, cyan, coral, violet). Blue and grey are hidden from the
         # UI but still recorded for data. Default on.
         self.top_rarity_filter_var = tk.BooleanVar(value=True)
+        # When on, Early Rocket alert streams are shown in the Rising UI
+        # (even if hidden by the Gold+ filter) and coloured green.
+        self.early_rocket_var = tk.BooleanVar(value=True)
         self.view_var = tk.StringVar(value=VIEW_HOT)
         self.rows = {}
         self.last_success_at = None
@@ -1576,6 +1585,12 @@ class DesktopMonitor:
         ).grid(row=0, column=6, padx=(14, 0), sticky="w")
         ttk.Checkbutton(
             controls,
+            text="Early Rockets (green)",
+            variable=self.early_rocket_var,
+            command=self.render_streams,
+        ).grid(row=0, column=7, padx=(14, 0), sticky="w")
+        ttk.Checkbutton(
+            controls,
             text="Auto",
             variable=self.auto_refresh_var,
             command=self.schedule_auto_refresh,
@@ -1613,6 +1628,7 @@ class DesktopMonitor:
         self.tree.tag_configure("high", foreground="#ffc857")
         self.tree.tag_configure("top", foreground="#ff718a")
         self.tree.tag_configure("up", foreground="#5fe37a")
+        self.tree.tag_configure("rarity_early_rocket", foreground=EARLY_ROCKET_GREEN)
         self.tree.tag_configure("down", foreground="#ff6b6b")
         for _band, _col in (("rarity_muted", RARITY_GREY), ("rarity_blue", RARITY_BLUE),
                             ("rarity_gold", RARITY_GOLD), ("rarity_cyan", RARITY_CYAN),
@@ -1874,8 +1890,11 @@ class DesktopMonitor:
                     if _s >= MIN_SUPPORT:
                         rarity_score = math.log10((_s + 1) / (_e + 1))
                 alerted = bool(row["reason"]) and not row["reason"].endswith("viewers (fixed threshold)")
-                if alerted or trend > 0 or (rarity_score or 0) >= 1.0:
-                    ranked.append(((alerted, rarity_score or 0, trend), stream))
+                # Early Rockets always rank in (even provisional/fixed-threshold
+                # ones), so they reach the display loop for the green tag.
+                is_early_rocket = row.get("alert_type") == "Early Rocket"
+                if alerted or is_early_rocket or trend > 0 or (rarity_score or 0) >= 1.0:
+                    ranked.append(((alerted or is_early_rocket, rarity_score or 0, trend), stream))
             ordered = [stream for _, stream in sorted(ranked, key=lambda entry: entry[0], reverse=True)]
         now = time.time()
         top3_ids = {id(s) for s in ordered[:3]} if (rising_view and self.cutoff_var.get()) else None
@@ -1932,12 +1951,20 @@ class DesktopMonitor:
                         rarity_band_colour,
                         "rarity_muted",
                     )
+            # Early Rocket flag: a young stream (age <= 10 min) that hit
+            # viewer thresholds with rare signals. When the Early Rockets
+            # checkbox is on, these are shown in the Rising UI (bypassing
+            # the Gold+ filter) and coloured green.
+            is_early_rocket = bool(row) and row.get("alert_type") == "Early Rocket"
+            show_early_rocket = rising_view and self.early_rocket_var.get() and is_early_rocket
             # Gold+ filter: in the Rising view, hide streams whose rarity
             # band is blue or grey (below gold). They are still recorded
-            # for data - this only gates UI display.
+            # for data - this only gates UI display. Early Rockets bypass
+            # the filter when the Early Rockets checkbox is on.
             if (
                 rising_view
                 and self.top_rarity_filter_var.get()
+                and not show_early_rocket
                 and (rarity_band_colour is None or rarity_band_colour in (RARITY_BLUE, RARITY_GREY))
             ):
                 continue
@@ -1947,7 +1974,10 @@ class DesktopMonitor:
             if iid in self.visible_rooms:
                 continue
             if rising_view:
-                tags = (rarity_tag or "rarity_muted",)
+                if show_early_rocket:
+                    tags = ("rarity_early_rocket",)
+                else:
+                    tags = (rarity_tag or "rarity_muted",)
             else:
                 tags = (viewer_band(viewers),)
             v_arrow = ""

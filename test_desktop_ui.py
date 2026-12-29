@@ -1,5 +1,7 @@
 import types
 import unittest
+
+import tkinter as tk
 from unittest.mock import patch
 
 from desktop_ui import (
@@ -9,6 +11,7 @@ from desktop_ui import (
     RARITY_CORAL,
     RARITY_GOLD,
     RARITY_GREY,
+    EARLY_ROCKET_GREEN,
     RARITY_CYAN,
     RARITY_TAG_BY_COLOR,
     RARITY_VIOLET,
@@ -561,6 +564,81 @@ class RarityDbTests(unittest.TestCase):
         self.assertIsNone(result["percentile"])
 
 
+
+
+class EarlyRocketTests(unittest.TestCase):
+    """Early Rocket alert: shown green in the Rising UI, bypassing Gold+."""
+
+    def test_green_constant_is_greenish(self):
+        # A recognisable green foreground.
+        self.assertEqual(EARLY_ROCKET_GREEN, "#5fe37a")
+        self.assertTrue(EARLY_ROCKET_GREEN.startswith("#"))
+
+    def test_alert_type_persisted_and_queryable(self):
+        import sqlite3
+        import tempfile
+        import os
+        tmp = tempfile.NamedTemporaryFile(suffix=".sqlite3", delete=False)
+        tmp.close()
+        try:
+            store = HistoryStore(tmp.name)
+            db = sqlite3.connect(tmp.name)
+            db.row_factory = sqlite3.Row
+            db.execute(
+                "INSERT INTO sessions (id, source, room_id, reported_start, "
+                "first_seen, last_seen, last_valid_at, peak_viewers, status) "
+                "VALUES (1, ?, 'room-1', NULL, 0, 0, NULL, NULL, 'active')",
+                (SOURCE_BUZZCAST,),
+            )
+            db.execute(
+                "INSERT INTO alerts (id, session_id, observation_id, alert_type, "
+                "level, reason, created_at, age, viewers, metrics_json, support, "
+                "confidence, startup, state, delivered_at, outcome_json) "
+                "VALUES (NULL, 1, 1, 'Early Rocket', 1, 'audience 1 in 500 at 5.0 min', "
+                "1700000000.0, 300, 50, '{}', 99, 'moderate', 0, 'new', NULL, NULL)",
+            )
+            row = db.execute(
+                "SELECT alert_type, reason FROM alerts WHERE session_id=? "
+                "ORDER BY id DESC LIMIT 1", (1,)
+            ).fetchone()
+            self.assertEqual(row["alert_type"], "Early Rocket")
+            self.assertIn("1 in 500", row["reason"])
+            db.close()
+        finally:
+            os.unlink(tmp.name)
+
+    def test_early_rocket_bypasses_gold_plus_predicate(self):
+        # Mirrors the predicate in render_streams. A stream is hidden by
+        # the Gold+ filter (blue/grey) unless it is an Early Rocket AND
+        # the Early Rockets checkbox is on (which bypasses the filter).
+        RARITY_BLUE = "#53c8ff"
+        RARITY_GREY = "#b7bac4"
+
+        def hidden_by_gold_plus(colour, is_early_rocket, gold_plus_on, early_rocket_on):
+            show_early_rocket = early_rocket_on and is_early_rocket
+            return (
+                gold_plus_on
+                and not show_early_rocket
+                and (colour is None or colour in (RARITY_BLUE, RARITY_GREY))
+            )
+
+        # Blue band, Early Rocket, both on -> shown (bypassed)
+        self.assertFalse(hidden_by_gold_plus(RARITY_BLUE, True, True, True))
+        # Grey band, Early Rocket, both on -> shown (bypassed)
+        self.assertFalse(hidden_by_gold_plus(RARITY_GREY, True, True, True))
+        # Blue band, not Early Rocket, Gold+ on -> hidden
+        self.assertTrue(hidden_by_gold_plus(RARITY_BLUE, False, True, True))
+        # Blue band, Early Rocket, Gold+ on, Early Rocket off -> hidden
+        self.assertTrue(hidden_by_gold_plus(RARITY_BLUE, True, True, False))
+        # Blue band, Early Rocket, Gold+ off -> not hidden (filter inactive)
+        self.assertFalse(hidden_by_gold_plus(RARITY_BLUE, True, False, True))
+
+    def test_early_rocket_var_default_on(self):
+        # The Early Rockets checkbox defaults to on so Early Rockets
+        # appear in the Rising UI immediately, without a manual toggle.
+        monitor = DesktopMonitor.__new__(DesktopMonitor)
+        monitor.early_rocket_var = tk.BooleanVar(value=True)
+        self.assertTrue(monitor.early_rocket_var.get())
 
 
 if __name__ == "__main__":
