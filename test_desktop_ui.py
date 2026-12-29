@@ -1,14 +1,33 @@
+import types
 import unittest
 from unittest.mock import patch
 
 from desktop_ui import (
+    BASELINE_VERSION,
+    MIN_SUPPORT,
+    RARITY_BLUE,
+    RARITY_CORAL,
+    RARITY_GOLD,
+    RARITY_GREY,
+    RARITY_CYAN,
+    RARITY_TAG_BY_COLOR,
+    RARITY_VIOLET,
     SOURCE_BUZZCAST,
     BackendClient,
+    DesktopMonitor,
+    HistoryStore,
     duration_text,
+    HIT_SOUND_NAME,
     live_url,
+    odds_label,
+    play_hit_sound,
     open_live_in_existing_chrome,
     open_url_in_existing_chrome,
     passes_follower_limit,
+    rarity_band,
+    rarity_odds,
+    rarity_text,
+    rarity_tooltip,
     stream_room,
     viewer_band,
 )
@@ -60,7 +79,11 @@ class DesktopUITests(unittest.TestCase):
         client.base_url = "http://127.0.0.1:8080"
         with patch.object(client, "_request", return_value={}) as request:
             client.pull(SOURCE_BUZZCAST)
-        self.assertEqual(request.call_args.args[1], "/api/buzzcast/pull?max_pages=20")
+            # Default page count is MAX_PAGES (10).
+            self.assertEqual(request.call_args.args[1], "/api/buzzcast/pull?max_pages=10")
+            # An explicit max_pages overrides the default.
+            client.pull(SOURCE_BUZZCAST, max_pages=4)
+            self.assertEqual(request.call_args.args[1], "/api/buzzcast/pull?max_pages=4")
 
     def test_old_backend_without_buzzcast_route_is_not_reused(self):
         client = BackendClient(".")
@@ -109,6 +132,435 @@ class DesktopUITests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "trusted HTTPS"):
                 open_url_in_existing_chrome("https://example.com/room")
         visible_chrome.assert_not_called()
+
+
+class PagesInputTests(unittest.TestCase):
+    """Tests for the configurable page-count input and clamping."""
+
+    @staticmethod
+    def _probe(value):
+        probe = types.SimpleNamespace()
+        probe.pages_var = types.SimpleNamespace(get=lambda: value)
+        return probe
+
+    def test_default_is_ten(self):
+        from desktop_ui import MAX_PAGES
+        self.assertEqual(MAX_PAGES, "10")
+
+    def test_max_pages_valid(self):
+        self.assertEqual(DesktopMonitor.max_pages(self._probe("5")), 5)
+        self.assertEqual(DesktopMonitor.max_pages(self._probe("0")), 0)
+
+    def test_max_pages_clamps_high(self):
+        self.assertEqual(DesktopMonitor.max_pages(self._probe("9999")), 1000)
+
+    def test_max_pages_clamps_low(self):
+        self.assertEqual(DesktopMonitor.max_pages(self._probe("-3")), 0)
+
+    def test_max_pages_non_numeric_falls_back(self):
+        self.assertEqual(DesktopMonitor.max_pages(self._probe("abc")), 10)
+        self.assertEqual(DesktopMonitor.max_pages(self._probe("")), 10)
+
+
+class RefreshSecondsTests(unittest.TestCase):
+    """Tests for the refresh-interval input and minimum-latency (0)."""
+
+    @staticmethod
+    def _probe(value):
+        probe = types.SimpleNamespace()
+        probe.refresh_seconds_var = types.SimpleNamespace(get=lambda: value)
+        return probe
+
+    def test_default_is_zero(self):
+        from desktop_ui import DEFAULT_REFRESH_SECONDS, MIN_REFRESH_SECONDS
+        self.assertEqual(DEFAULT_REFRESH_SECONDS, 0)
+        self.assertEqual(MIN_REFRESH_SECONDS, 0)
+
+    def test_zero_means_minimum_latency(self):
+        self.assertEqual(DesktopMonitor.refresh_seconds(self._probe("0")), 0)
+
+    def test_valid_interval(self):
+        self.assertEqual(DesktopMonitor.refresh_seconds(self._probe("30")), 30)
+
+    def test_clamps_high(self):
+        self.assertEqual(DesktopMonitor.refresh_seconds(self._probe("999999")), 86400)
+
+    def test_clamps_low(self):
+        self.assertEqual(DesktopMonitor.refresh_seconds(self._probe("-5")), 0)
+
+    def test_non_numeric_falls_back(self):
+        self.assertEqual(DesktopMonitor.refresh_seconds(self._probe("abc")), 0)
+        self.assertEqual(DesktopMonitor.refresh_seconds(self._probe("")), 0)
+
+
+class RefreshBackoffTests(unittest.TestCase):
+    """Tests for the failure backoff in schedule_auto_refresh."""
+
+    @staticmethod
+    def _probe(refresh_value=0):
+        root = types.SimpleNamespace()
+        calls = {}
+        root.after = lambda ms, fn: calls.__setitem__("after_ms", ms) or "id"
+        root.after_cancel = lambda i: calls.__setitem__("cancelled", i)
+        probe = types.SimpleNamespace()
+        probe.root = root
+        probe.auto_refresh_after = None
+        probe.closed = False
+        probe.auto_refresh_var = types.SimpleNamespace(get=lambda: True)
+        set_calls = []
+        probe.refresh_seconds_var = types.SimpleNamespace(set=lambda v: set_calls.append(v))
+        probe.refresh_seconds = lambda: refresh_value
+        probe.pull_now = lambda: None
+        return probe, calls, set_calls
+
+    def test_backoff_constant(self):
+        from desktop_ui import RETRY_BACKOFF_SECONDS
+        self.assertEqual(RETRY_BACKOFF_SECONDS, 15)
+
+    def test_force_backoff_delays_retry(self):
+        probe, calls, set_calls = self._probe(refresh_value=0)
+        DesktopMonitor.schedule_auto_refresh(probe, force_seconds=15)
+        self.assertEqual(calls["after_ms"], 15000)
+        # force_seconds must not overwrite the user's refresh input.
+        self.assertEqual(set_calls, [])
+
+    def test_success_uses_configured_refresh(self):
+        probe, calls, set_calls = self._probe(refresh_value=0)
+        DesktopMonitor.schedule_auto_refresh(probe)
+        self.assertEqual(calls["after_ms"], 0)
+        self.assertEqual(set_calls, ["0"])
+
+    def test_success_respects_positive_refresh(self):
+        probe, calls, set_calls = self._probe(refresh_value=30)
+        DesktopMonitor.schedule_auto_refresh(probe)
+        self.assertEqual(calls["after_ms"], 30000)
+
+
+class TopRarityFilterTests(unittest.TestCase):
+    """The Gold+ filter hides blue and grey bands, shows gold/cyan/coral/violet."""
+
+    @staticmethod
+    def _hidden(colour):
+        # Mirrors the predicate in render_streams: hidden when the band is
+        # blue or grey (or no score at all).
+        return colour is None or colour in (RARITY_BLUE, RARITY_GREY)
+
+    def test_blue_is_hidden(self):
+        self.assertTrue(self._hidden(RARITY_BLUE))
+
+    def test_grey_is_hidden(self):
+        self.assertTrue(self._hidden(RARITY_GREY))
+
+    def test_no_score_is_hidden(self):
+        self.assertTrue(self._hidden(None))
+
+    def test_gold_is_shown(self):
+        self.assertFalse(self._hidden(RARITY_GOLD))
+
+    def test_cyan_is_shown(self):
+        self.assertFalse(self._hidden(RARITY_CYAN))
+
+    def test_coral_is_shown(self):
+        self.assertFalse(self._hidden(RARITY_CORAL))
+
+    def test_violet_is_shown(self):
+        self.assertFalse(self._hidden(RARITY_VIOLET))
+
+
+class CyanBandTests(unittest.TestCase):
+    """Cyan = top-dweller tier: >=500 or >=1000 with no growth."""
+
+    def test_cyan_at_500_no_growth(self):
+        self.assertEqual(rarity_band(4999, 9, False), RARITY_CYAN)
+
+    def test_cyan_at_1000_no_growth(self):
+        self.assertEqual(rarity_band(9999, 9, False), RARITY_CYAN)
+
+    def test_gold_still_at_100_no_growth(self):
+        # gold is now strictly >=100 and <500
+        self.assertEqual(rarity_band(999, 9, False), RARITY_GOLD)
+
+    def test_gold_still_at_100_with_growth(self):
+        self.assertEqual(rarity_band(999, 9, True), RARITY_GOLD)
+
+    def test_gold_just_below_500(self):
+        self.assertEqual(rarity_band(4899, 9, False), RARITY_GOLD)  # N ~ 490
+
+    def test_cyan_above_violet_threshold_no_growth(self):
+        # >=1000 no growth is cyan, not violet
+        self.assertEqual(rarity_band(99999, 9, False), RARITY_CYAN)
+
+    def test_cyan_maps_to_rarity_cyan_tag(self):
+        self.assertEqual(RARITY_TAG_BY_COLOR[RARITY_CYAN], "rarity_cyan")
+
+    def test_hit_sound_name(self):
+        self.assertEqual(HIT_SOUND_NAME, "hit.mp3")
+
+    def test_play_hit_sound_missing_file_is_safe(self):
+        # No file on disk in the test env: must not raise.
+        play_hit_sound()  # should silently no-op
+
+
+class RarityColorTagsTests(unittest.TestCase):
+    """Regression tests: rarity colours must map to configured tag names."""
+
+    def test_every_colour_maps_to_a_tag_name(self):
+        for colour in (RARITY_GREY, RARITY_BLUE, RARITY_GOLD,
+                       RARITY_CORAL, RARITY_VIOLET):
+            self.assertIn(colour, RARITY_TAG_BY_COLOR)
+            tag = RARITY_TAG_BY_COLOR[colour]
+            self.assertTrue(tag.startswith("rarity_"))
+
+    def test_rarity_band_output_is_always_a_known_colour(self):
+        # Every colour rarity_band can return must be a key in the map,
+        # otherwise the row would fall back to a tag with no foreground
+        # (i.e. white text - the bug this guards against).
+        cases = [(20, 0, True), (20, 0, False), (99, 9, True), (99, 9, False),
+                 (999, 9, True), (4999, 9, True), (4999, 9, False),
+                 (9999, 9, True), (9999, 9, False), (19, 0, True),
+                 (None, 0, True)]
+        for support, exceeding, growth in cases:
+            colour = rarity_band(support, exceeding, growth)
+            self.assertIn(colour, RARITY_TAG_BY_COLOR)
+
+    def test_tag_name_for_band(self):
+        # gold band -> rarity_gold tag, not the colour string.
+        colour = rarity_band(999, 9, True)  # N=100 -> gold
+        self.assertEqual(RARITY_TAG_BY_COLOR[colour], "rarity_gold")
+
+
+class RarityTests(unittest.TestCase):
+    """Tests for the "1 in N" log-rarity score, colours and tooltip."""
+
+    def test_baseline_version_bumped(self):
+        self.assertEqual(BASELINE_VERSION, 2)
+
+    def test_odds_label_formatting(self):
+        self.assertEqual(odds_label(5.0), "1 in 5.0")
+        self.assertEqual(odds_label(9.9), "1 in 9.9")
+        self.assertEqual(odds_label(10.0), "1 in 10")
+        self.assertEqual(odds_label(999), "1 in 999")
+        self.assertEqual(odds_label(1000), "1 in 1,000")
+        self.assertEqual(odds_label(5000), "1 in 5,000")
+
+    def test_no_sessions_matching_is_open_ended(self):
+        # exceeding == 0 -> N = support+1, score and odds get "+".
+        score, odds, open_ended = rarity_odds(20, 0)
+        self.assertTrue(open_ended)
+        self.assertEqual(odds, "1 in 21+")
+        self.assertAlmostEqual(score, 1.322, places=3)
+        self.assertEqual(rarity_text(20, 0), "1 in 21+")
+
+    def test_all_values_equal(self):
+        # All comparable sessions >= current -> exceeding == support.
+        score, odds, open_ended = rarity_odds(20, 20)
+        self.assertFalse(open_ended)
+        self.assertEqual(odds, "1 in 1.0")
+        self.assertAlmostEqual(score, 0.0, places=6)
+        self.assertEqual(rarity_text(20, 20), "1 in 1.0")
+
+    def test_ties(self):
+        # 10 of 20 sessions tie/beat the current value.
+        score, odds, open_ended = rarity_odds(20, 10)
+        self.assertFalse(open_ended)
+        self.assertAlmostEqual(score, 0.281, places=3)  # log10(21/11)
+        self.assertEqual(rarity_text(20, 10), "1 in 1.9")
+
+    def test_score_converts_to_one_in_n(self):
+        # A log-score of ~3.4 (N = 10**3.4 ~ 2512) displays as "1 in 2,512".
+        # support=2511, exceeding=0 -> N = 2512, open-ended "+".
+        self.assertEqual(rarity_text(2511, 0), "1 in 2,512+")
+        # A plain (non-open) example: support=999, exceeding=9 -> N=100.
+        self.assertEqual(rarity_text(999, 9), "1 in 100")
+
+    def test_insufficient_support_returns_none(self):
+        self.assertIsNone(rarity_text(MIN_SUPPORT - 1, 0))
+        self.assertIsNone(rarity_text(None, 0))
+        self.assertIsNone(rarity_text(0, 0))
+        self.assertEqual(rarity_band(MIN_SUPPORT - 1, 0, True), RARITY_GREY)
+        self.assertEqual(rarity_band(None, 0, True), RARITY_GREY)
+
+    def test_color_boundaries(self):
+        # grey: odds < 10
+        self.assertEqual(rarity_band(20, 16, True), RARITY_GREY)   # N ~ 1.2
+        # blue: >= 10 (no growth gate)
+        self.assertEqual(rarity_band(99, 9, True), RARITY_BLUE)    # N = 10
+        self.assertEqual(rarity_band(99, 9, False), RARITY_BLUE)
+        # gold: >= 100
+        self.assertEqual(rarity_band(999, 9, True), RARITY_GOLD)   # N = 100
+        self.assertEqual(rarity_band(999, 9, False), RARITY_GOLD)
+        # coral: >= 500 AND growth
+        self.assertEqual(rarity_band(4999, 9, True), RARITY_CORAL)  # N = 500
+        # cyan: >= 500 no growth (top-dweller tier)
+        self.assertEqual(rarity_band(4999, 9, False), RARITY_CYAN)
+        # violet: >= 1000 AND growth
+        self.assertEqual(rarity_band(9999, 9, True), RARITY_VIOLET)  # N = 1000
+        # cyan: >= 1000 no growth (top-dweller tier)
+        self.assertEqual(rarity_band(9999, 9, False), RARITY_CYAN)
+
+    def test_color_blue_below_gold_no_growth_gate(self):
+        # Odds just under 100 stays blue regardless of growth.
+        self.assertEqual(rarity_band(989, 9, False), RARITY_BLUE)  # N ~ 99
+
+    def test_rarest_signal_excludes_follower_context(self):
+        # best_rarity must pick the rarest of level/velocity/acceleration/
+        # milestone and ignore follower_context even when it is the rarest.
+        def res(support, exceeding):
+            return {"support": support, "exceeding": exceeding, "percentile": 99.0}
+        assessment = {
+            "level": res(100, 5),            # N~16.8, score 1.23 (rarest)
+            "velocity": res(100, 50),        # N~2, score 0.3
+            "acceleration": res(100, 99),    # N~1, score 0
+            "milestone": res(100, 95),       # N~5, score 0.7
+            "follower_context": res(1000, 0),  # rarest overall (N=1001)
+        }
+        name, result = DesktopMonitor.best_rarity(None, assessment)
+        self.assertEqual(name, "level")
+        self.assertEqual(result["support"], 100)
+
+    def test_best_rarity_no_score(self):
+        self.assertEqual(DesktopMonitor.best_rarity(None, {}), (None, None))
+        self.assertEqual(
+            DesktopMonitor.best_rarity(None, {"level": {"support": 5, "exceeding": 0, "percentile": None}}),
+            (None, None),
+        )
+
+    def test_tooltip_text(self):
+        result = {"support": 99, "exceeding": 9, "confidence": "moderate"}
+        text = rarity_tooltip(result, "velocity")
+        self.assertIn("velocity", text)
+        self.assertIn("1 in 10", text)
+        self.assertIn("9 of 99 comparable sessions matched or beat this", text)
+        self.assertIn("confidence: moderate", text)
+
+    def test_tooltip_insufficient_support(self):
+        text = rarity_tooltip({"support": 5, "exceeding": 0, "confidence": "provisional"}, "level")
+        self.assertIn("insufficient support", text)
+
+    def test_tooltip_empty(self):
+        self.assertEqual(rarity_tooltip(None, "level"), "")
+        self.assertEqual(rarity_tooltip({}, "level"), "")
+
+
+class RarityDbTests(unittest.TestCase):
+    """DB-level tests for _compare / _milestone_rarity exceeding counts."""
+
+    def setUp(self):
+        import os
+        import sqlite3
+        import tempfile
+        self.tmp = tempfile.NamedTemporaryFile(suffix=".sqlite3", delete=False)
+        self.tmp.close()
+        self.store = HistoryStore(self.tmp.name)
+        self.db = sqlite3.connect(self.tmp.name)
+        self.db.row_factory = sqlite3.Row
+        self.base = 1_700_000_000.0
+
+    def tearDown(self):
+        self.db.close()
+        import os
+        os.unlink(self.tmp.name)
+
+    def _add_feature(self, session_id, observed_at, age, viewers,
+                     followers=None, trend_vpm=None, accel=None):
+        self.db.execute(
+            "INSERT INTO features (observation_id, session_id, source, observed_at, age, "
+            "first_seen_age, viewers, followers, peak, prev_gap, delta_1m, delta_3m, "
+            "delta_5m, vpm_recent, trend_vpm, accel, lifetime_vpm, obs_count, quality, "
+            "delta_since_last) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (None, session_id, SOURCE_BUZZCAST, observed_at, age, None, viewers,
+             followers, None, None, None, None, None, None, trend_vpm, accel, None, 1, "good", None),
+        )
+
+    def _target(self, session_id, viewers, age=300.0, observed_at=None, trend_vpm=None, accel=None):
+        observed_at = observed_at if observed_at is not None else self.base
+        return {
+            "observation_id": 999999, "session_id": session_id, "source": SOURCE_BUZZCAST,
+            "observed_at": observed_at, "age": age, "viewers": viewers,
+            "followers": None, "trend_vpm": trend_vpm, "accel": accel,
+        }
+
+    def test_compare_no_sessions_matching(self):
+        # 20 comparables all below the target -> exceeding == 0.
+        for i in range(20):
+            self._add_feature(1000 + i, self.base - 60, 300.0, 100)
+        target = self._target(0, 9999)
+        result = self.store._compare(self.db, target, "viewers", {})
+        self.assertEqual(result["support"], 20)
+        self.assertEqual(result["exceeding"], 0)
+        self.assertIsNotNone(result["percentile"])
+
+    def test_compare_ties(self):
+        # 10 comparables at 100 (>= target), 10 at 50.
+        for i in range(10):
+            self._add_feature(1000 + i, self.base - 60, 300.0, 100)
+        for i in range(10, 20):
+            self._add_feature(1000 + i, self.base - 60, 300.0, 50)
+        target = self._target(0, 100)
+        result = self.store._compare(self.db, target, "viewers", {})
+        self.assertEqual(result["support"], 20)
+        self.assertEqual(result["exceeding"], 10)
+
+    def test_compare_all_values_equal(self):
+        for i in range(20):
+            self._add_feature(1000 + i, self.base - 60, 300.0, 100)
+        target = self._target(0, 100)
+        result = self.store._compare(self.db, target, "viewers", {})
+        self.assertEqual(result["support"], 20)
+        self.assertEqual(result["exceeding"], 20)
+
+    def test_compare_insufficient_support(self):
+        # Only 5 comparables -> percentile None, but exceeding still counted.
+        for i in range(5):
+            self._add_feature(1000 + i, self.base - 60, 300.0, 100)
+        target = self._target(0, 200)
+        result = self.store._compare(self.db, target, "viewers", {})
+        self.assertEqual(result["support"], 5)
+        self.assertEqual(result["exceeding"], 0)
+        self.assertIsNone(result["percentile"])
+        # rarity_text reports a dash (None) below minimum support.
+        self.assertIsNone(rarity_text(result["support"], result["exceeding"]))
+
+    def test_milestone_rarity_exceeding(self):
+        # Target reached milestone 100 at age 300. 20 eligible sessions; 5 of
+        # them also reached milestone 100 by age <= 300.
+        target_obs = 999999
+        self.db.execute(
+            "INSERT INTO milestones VALUES (?,?,?,?,?,?,?,?)",
+            (0, 100, None, target_obs, None, 300.0, None, self.base),
+        )
+        # 20 eligible sessions with viewers NOT NULL, age <= 300.
+        for i in range(20):
+            self._add_feature(1000 + i, self.base - 60, 200.0, 250)
+        # 5 of them reached milestone 100 by age <= 300.
+        for i in range(5):
+            self.db.execute(
+                "INSERT INTO milestones VALUES (?,?,?,?,?,?,?,?)",
+                (1000 + i, 100, None, 880000 + i, None, 250.0, None, self.base - 60),
+            )
+        target = self._target(0, 250, age=300.0)
+        result = self.store._milestone_rarity(self.db, target)
+        self.assertIsNotNone(result)
+        self.assertEqual(result["support"], 20)
+        self.assertEqual(result["exceeding"], 5)
+        self.assertEqual(result["milestone"], 100)
+
+    def test_milestone_rarity_insufficient_support(self):
+        target_obs = 999999
+        self.db.execute(
+            "INSERT INTO milestones VALUES (?,?,?,?,?,?,?,?)",
+            (0, 100, None, target_obs, None, 300.0, None, self.base),
+        )
+        # Only 5 eligible sessions.
+        for i in range(5):
+            self._add_feature(1000 + i, self.base - 60, 200.0, 250)
+        target = self._target(0, 250, age=300.0)
+        result = self.store._milestone_rarity(self.db, target)
+        self.assertIsNotNone(result)
+        self.assertEqual(result["support"], 5)
+        self.assertIsNone(result["percentile"])
+
+
 
 
 if __name__ == "__main__":

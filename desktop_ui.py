@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import shutil
 import socket
@@ -17,24 +18,71 @@ from datetime import datetime
 from pathlib import Path
 from tkinter import messagebox, ttk
 
+try:
+    import winsound
+except ImportError:  # not on Windows; sound is best-effort
+    winsound = None
+
 
 HIT_VIEWERS = 100
-DEFAULT_REFRESH_SECONDS = 60
-MIN_REFRESH_SECONDS = 30
+DEFAULT_REFRESH_SECONDS = 0
+MIN_REFRESH_SECONDS = 0
+# Minimum breather after a failed/timed-out pull before retrying. With a
+# 0 (minimum-latency) refresh, an immediate retry would pile the next
+# request behind a still-running/hung backend handler, so failures back
+# off instead of hammering. Successful pulls still re-arm immediately.
+RETRY_BACKOFF_SECONDS = 15
+FRIEND_SOUND_NAME = "friend.mp3"
+# Played once when a stream hits the cyan top-dweller rarity band
+# (odds >= 500 or >= 1000 with no growth). Same directory as friend.mp3.
+HIT_SOUND_NAME = "hit.mp3"
+CUTOFF_AGE_SECONDS = 420
+CUTOFF_TOP_N = 3
 SOURCE_TIKTOK = "TikTok"
 SOURCE_BUZZCAST = "BuzzCast Latest"
 VIEW_HOT = "Hot Now"
 VIEW_RISING = "Rising / Early Breakout"
-MAX_PAGES = "20"
+MAX_PAGES = "10"
 MILESTONES = (100, 250, 500, 1000, 2500, 5000, 10000)
 SESSION_GAP_SECONDS = 1800
 SAME_START_GAP_SECONDS = 21600
 COVERAGE_GAP_SECONDS = 600
 FOLLOWUP_SECONDS = 1800
 EARLY_AGE_SECONDS = 600
-BASELINE_VERSION = 1
+BASELINE_VERSION = 2
 BASELINE_DAYS = 30
 MIN_SUPPORT = 20
+
+# Rarity colours for the Rising / Early Breakout RARITY column. The band is
+# chosen from the unrounded "1 in N" odds, with the growth gate applied to
+# the coral/violet bands only. Colours mean rarity ONLY here - the
+# viewer-count colours (quiet/hit/high/top) remain for the Hot Now view.
+RARITY_GREY = "#b7bac4"
+RARITY_BLUE = "#53c8ff"
+RARITY_GOLD = "#ffc857"
+RARITY_CORAL = "#ff5c7a"
+RARITY_VIOLET = "#d35aff"
+# Cyan for the no-growth top-dweller cases: odds >= 500 (or >= 1000)
+# with no positive growth. These are still rare/important, so they get
+# their own colour instead of falling back to gold.
+RARITY_CYAN = "#2fd4e0"
+# Maps each rarity colour to the Treeview tag name that carries it.
+# rarity_band() returns a colour; the tag applied to a row must be the
+# tag NAME registered via tag_configure, not the colour string itself.
+RARITY_TAG_BY_COLOR = {
+    RARITY_GREY: "rarity_muted",
+    RARITY_BLUE: "rarity_blue",
+    RARITY_GOLD: "rarity_gold",
+    RARITY_CORAL: "rarity_coral",
+    RARITY_VIOLET: "rarity_violet",
+    RARITY_CYAN: "rarity_cyan",
+}
+RARITY_LABELS = {
+    "level": "audience level",
+    "velocity": "velocity",
+    "acceleration": "acceleration",
+    "milestone": "milestone timing",
+}
 LIKELIHOOD_SUPPORT = 30
 ALERT_COOLDOWN_SECONDS = 600
 RISING_MIN_VPM = 10
@@ -42,6 +90,48 @@ RISING_MIN_GAIN = 30
 ROCKET_MIN_VIEWERS = 50
 PROVISIONAL_ROCKET_VIEWERS = 200
 PROVISIONAL_ROCKET_AGE = 300
+
+# Blacklist copied from Ardebug.py (blacklisted_words / blacklisted_emojis).
+# Ardebug.py itself is not imported: it depends on Android automation
+# libraries (uiautomator2, websocket, plyer) and runs top-level code.
+# Matching mirrors Ardebug.check_thresholds: case-sensitive substring
+# (the list carries multiple case variants for that reason).
+# The whitelist (whitelisted_titles) and country list in Ardebug.py are
+# intentionally not carried over. BuzzCast only.
+BLACKLISTED_WORDS = [
+    "Grupo", "Priv", "Private", "private", "priv", "Pv", "pv", "PV",
+    "INDIVIDUAL", "Individual", "GRUPO", "gifts", "Gifts", "rosa",
+    "Rosa", "Foto", "FOTO", "SIGO", "Gift", "gift", "=", "grp", "vip",
+    "VIP", "Vip", "rose", "Rose", "ROSE", "Privado", "PRIVADO", "privado",
+    "PRIVATE", "PRIV", "grupo", "10k", "10K", "5K", "5k", "2K", "2k", "3K", "3k", "Cum",
+    "CUM", "cum", "pix", "PIX", "pics", "pls", "plz", "please", "subasta", "SUBASTA", "Subasta",
+    "LUSH", "Lush", "lush", "MAX", "DADDY", "Papi", "PAPI", "ZADDY", "video", "Video", "VIDEO", "Reais", "REAIS", "reais", "Squit", "squit", "$",
+    "Support", "SUPPORT", "support", "sigo", "Silvana", "99", "Squirt", "squirt", "SQUIRT",
+]
+BLACKLISTED_EMOJIS = [
+    "💄", "🌹", "🦄", "🥒", "🎥", "📷", "🎁", "👑", "🔑", "🔥", "😈", "💋", "❤️", "😀", "😃", "😄", "🥵", "😛", "😝", "👄", "👀", "✨", "🐻", "😘", "🤪", "💦", "🐇", "🤭", "🍒", "🫦", "💕", "😉",
+]
+
+
+def is_blacklisted_title(title):
+    if not title:
+        return False
+    text = str(title)
+    return any(word in text for word in BLACKLISTED_WORDS) or any(
+        emoji in text for emoji in BLACKLISTED_EMOJIS
+    )
+
+
+def stream_title(stream, room=None):
+    room = room or {}
+    for source in (stream, room):
+        for key in ("title", "room_title", "roomTitle", "stream_title", "name", "description", "room_name"):
+            value = source.get(key) if isinstance(source, dict) else None
+            if value:
+                return str(value)
+    return ""
+
+
 SCHEMA_V1 = """
 CREATE TABLE pulls (
     id TEXT PRIMARY KEY, source TEXT NOT NULL, params_json TEXT NOT NULL,
@@ -104,7 +194,19 @@ CREATE TABLE followups (
     future_peak INTEGER NOT NULL, reached INTEGER NOT NULL, resolved_at REAL NOT NULL
 );
 """
-MIGRATIONS = (SCHEMA_V1,)
+SCHEMA_V2 = """
+CREATE TABLE IF NOT EXISTS identities (
+    creator_key TEXT PRIMARY KEY,
+    handle TEXT, nickname TEXT, source TEXT,
+    priority INTEGER NOT NULL DEFAULT 0,
+    blocked INTEGER NOT NULL DEFAULT 0,
+    added_at REAL NOT NULL
+);
+"""
+SCHEMA_V3 = """
+ALTER TABLE features ADD COLUMN delta_since_last INTEGER;
+"""
+MIGRATIONS = (SCHEMA_V1, SCHEMA_V2, SCHEMA_V3)
 
 
 def duration_text(start_time, now=None):
@@ -173,6 +275,7 @@ def stream_room(stream, source):
         "user_count": stream.get("viewer_count"),
         "start_time": stream.get("start_time"),
         "share_url": stream.get("share_url"),
+        "title": stream_title(stream),
         "_source": SOURCE_BUZZCAST,
         "owner": {
             "display_id": stream.get("username") or "",
@@ -184,6 +287,48 @@ def stream_room(stream, source):
 
 def live_url(handle):
     return f"https://www.tiktok.com/@{urllib.parse.quote(handle, safe='')}/live"
+
+
+def play_friend_sound():
+    """Play the friend-online notification sound. Best-effort, never raises."""
+    if winsound is None:
+        return
+    path = app_data_directory() / FRIEND_SOUND_NAME
+    try:
+        if not path.exists():
+            return
+        winsound.PlaySound(str(path), winsound.SND_FILENAME)
+    except (OSError, RuntimeError, ValueError):
+        pass
+
+def play_hit_sound():
+    """Play the rarity top-dweller (cyan) hit sound. Best-effort, never raises."""
+    if winsound is None:
+        return
+    path = app_data_directory() / HIT_SOUND_NAME
+    try:
+        if not path.exists():
+            return
+        winsound.PlaySound(str(path), winsound.SND_FILENAME)
+    except (OSError, RuntimeError, ValueError):
+        pass
+
+
+def identity_from_stream(source, stream, room=None):
+    """Resolve a stable identity key plus display name for a stream row.
+
+    The key is derived from room-owned data only (not the stream dict) so that
+    the same creator always maps to the same key whether we compute it from the
+    right-click menu (room only) or the render loop (room + stream).
+    """
+    room = room or stream_room(stream, source)
+    owner = room.get("owner") or {}
+    handle = owner.get("display_id") or None
+    nickname = owner.get("nickname") or None
+    creator_id = owner.get("id_str") or owner.get("id")
+    display = handle or nickname or "Unknown"
+    identity = handle or nickname or creator_id or "unknown"
+    return f"{source}:{identity}", display, handle, nickname, creator_id
 
 
 def visible_chrome_executable():
@@ -246,7 +391,7 @@ def open_live_in_existing_chrome(handle):
     open_url_in_existing_chrome(live_url(handle))
 
 
-def open_url_in_existing_chrome(url):
+def open_url_in_existing_chrome(url, new_window=False):
     parsed = urllib.parse.urlsplit(url or "")
     allowed_hosts = {"www.tiktok.com", "www.buzzcast.com", "s.buzzcast.info"}
     if (
@@ -259,8 +404,9 @@ def open_url_in_existing_chrome(url):
     executable = visible_chrome_executable()
     if not executable:
         raise RuntimeError("Open a Chrome window first; no new window was launched.")
+    flag = "--new-window" if new_window else "--new-tab"
     subprocess.Popen(
-        [executable, "--new-tab", url],
+        [executable, flag, url],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -328,6 +474,95 @@ def confidence_label(support, widened=False):
     if widened or support < 50:
         return "low"
     return "moderate" if support < 200 else "well-supported"
+
+
+def rarity_odds(support, exceeding):
+    """Return (score, odds, is_open) for a "1 in N" log-rarity score.
+
+    support    = number of distinct comparable sessions
+    exceeding  = number of those sessions whose value is >= the current value
+
+    N = (support + 1) / (exceeding + 1);  score = log10(N).
+    When exceeding == 0 the true value is at least support+1, so an open "+"
+    marker is appended to both the score and the odds. We deliberately avoid
+    -log10(1 - percentile/100), which is infinite at P100.
+    """
+    odds = (support + 1) / (exceeding + 1)
+    open_ended = exceeding == 0
+    score = math.log10(odds)
+    odds_text = odds_label(odds) + ("+" if open_ended else "")
+    return score, odds_text, open_ended
+
+
+def odds_label(odds):
+    """Format a "1 in N" label: one decimal below 10, else whole w/ separators."""
+    if odds < 10:
+        return f"1 in {odds:.1f}"
+    return f"1 in {int(round(odds)):,}"
+
+
+def rarity_score(support, exceeding):
+    """Score only (log10 N), or None when there is no score."""
+    if support is None or support < MIN_SUPPORT or exceeding is None:
+        return None
+    return math.log10((support + 1) / (exceeding + 1))
+
+
+def rarity_text(support, exceeding):
+    """Display text for the RARITY column: a "1 in N" label, or None
+    when there is no score (below minimum support). The open-ended "+"
+    is included when exceeding == 0 (the true N is at least support+1)."""
+    if support is None or support < MIN_SUPPORT or exceeding is None:
+        return None
+    _, odds_text, _ = rarity_odds(support, exceeding)
+    return odds_text
+
+
+def rarity_band(support, exceeding, growth):
+    """Colour for the RARITY cell in the Rising view (rarity only).
+
+    growth is True when the stream has positive growth (robust trend or recent
+    velocity). Muted grey for no score / below minimum support; blue >=10;
+    gold >=100; cyan >=500 (or >=1000) with no growth; coral >=500 AND growth;
+    violet >=1000 AND growth.
+    """
+    if support is None or support < MIN_SUPPORT or exceeding is None:
+        return RARITY_GREY
+    odds = (support + 1) / (exceeding + 1)
+    if odds >= 1000:
+        return RARITY_VIOLET if growth else RARITY_CYAN
+    if odds >= 500:
+        return RARITY_CORAL if growth else RARITY_CYAN
+    if odds >= 100:
+        return RARITY_GOLD
+    if odds >= 10:
+        return RARITY_BLUE
+    return RARITY_GREY
+
+
+def rarity_tooltip(result, label):
+    """Build the hover-explanation text for a RARITY cell.
+
+    result is a comparison/milestone dict carrying support, exceeding and
+    percentile (percentile is only used to sanity-check the count). label is the
+    human-readable signal name (e.g. "velocity").
+    """
+    if not result:
+        return ""
+    support = result.get("support")
+    exceeding = result.get("exceeding")
+    if support is None or exceeding is None:
+        return ""
+    if support < MIN_SUPPORT:
+        return f"{label}: insufficient support ({support} sessions)"
+    _, odds_text, _ = rarity_odds(support, exceeding)
+    conf = result.get("confidence", "provisional")
+    return (
+        f"{label}: {odds_text}\r\n"
+        f"{exceeding} of {support} comparable sessions matched or beat this\r\n"
+        f"confidence: {conf}"
+    )
+
 def age_half_width(age):
     if age < 300:
         return 60
@@ -336,6 +571,21 @@ def age_half_width(age):
     if age < 3600:
         return 450
     return age * 0.25
+
+
+STATS_BRACKETS = ("Absolute", "1-shot", "0-5m", "5-15m", "15-60m", "60m+")
+
+
+def age_bracket(age_seconds):
+    if age_seconds is None:
+        return None
+    if age_seconds < 300:
+        return "0-5m"
+    if age_seconds < 900:
+        return "5-15m"
+    if age_seconds < 3600:
+        return "15-60m"
+    return "60m+"
 class HistoryStore:
     def __init__(self, path):
         self.path = str(path)
@@ -362,26 +612,31 @@ class HistoryStore:
                 connection.executescript(f"BEGIN;{MIGRATIONS[index]}PRAGMA user_version={index + 1};COMMIT;")
         finally:
             connection.close()
-    def _insert_pull(self, db, source, started, completed, status, error=None, meta=None, count=None):
+    def _insert_pull(self, db, source, started, completed, status, error=None, meta=None, count=None, max_pages=MAX_PAGES):
         pull_id = uuid.uuid4().hex
         db.execute(
             "INSERT INTO pulls VALUES (?,?,?,?,?,?,?,?,?)",
-            (pull_id, source, json.dumps({"max_pages": MAX_PAGES}), started, completed, status,
+            (pull_id, source, json.dumps({"max_pages": max_pages}), started, completed, status,
              error, None if meta is None else json.dumps(meta, default=str), count),
         )
         return pull_id
-    def record_failure(self, source, started, error):
+    def record_failure(self, source, started, error, max_pages=MAX_PAGES):
         with self._connect() as db:
-            self._insert_pull(db, source, started, time.time(), "failed", error=error)
-    def record_success(self, source, data, started):
+            self._insert_pull(db, source, started, time.time(), "failed", error=error, max_pages=max_pages)
+    def record_success(self, source, data, started, blacklist=False, max_pages=MAX_PAGES):
         completed = time.time()
         streams = data.get("streams") or []
         meta = {key: value for key, value in data.items() if key != "streams"}
         items = []
         with self._connect() as db:
-            pull_id = self._insert_pull(db, source, started, completed, "success", meta=meta, count=len(streams))
+            pull_id = self._insert_pull(db, source, started, completed, "success", meta=meta, count=len(streams), max_pages=max_pages)
             for stream in streams:
                 room = stream_room(stream, source)
+                title = stream_title(stream, room)
+                # Blacklist mode (BuzzCast only): never record blacklisted
+                # streams, so they are omitted from calibration baselines.
+                if blacklist and source == SOURCE_BUZZCAST and is_blacklisted_title(title):
+                    continue
                 owner = room.get("owner") or {}
                 item = {
                     "room_id": room_identifier(room, stream) or None,
@@ -390,6 +645,7 @@ class HistoryStore:
                     "followers": room_followers(room),
                     "handle": owner.get("display_id") or None,
                     "nickname": owner.get("nickname") or None,
+                    "title": title,
                 }
                 creator_id = owner.get("id_str") or owner.get("id") or stream.get("user_id")
                 cursor = db.execute(
@@ -495,12 +751,14 @@ class HistoryStore:
             "prev_gap": None, "delta_1m": None, "delta_3m": None, "delta_5m": None,
             "vpm_recent": None, "trend_vpm": None, "accel": None, "lifetime_vpm": None,
             "obs_count": count, "quality": "missing-viewers",
+            "delta_since_last": None,
         }
         if viewers is not None:
             if history:
                 previous = history[-1]
                 gap = now - previous["observed_at"]
                 feature["prev_gap"] = gap
+                feature["delta_since_last"] = viewers - previous["viewers"]
                 if 10 <= gap <= COVERAGE_GAP_SECONDS:
                     feature["vpm_recent"] = (viewers - previous["viewers"]) / gap * 60
             for name, window in (("delta_1m", 60), ("delta_3m", 180), ("delta_5m", 300)):
@@ -580,10 +838,11 @@ class HistoryStore:
             if len(chosen) >= MIN_SUPPORT:
                 break
         values = [row[signal] for row in chosen.values()]
+        exceeding = sum(item >= value for item in values) if values else 0
         result = {
             "version": BASELINE_VERSION, "window": [low, high], "support": len(values),
             "confidence": confidence_label(len(values), factor > 1),
-            "percentile": None, "median": None, "mad": None,
+            "percentile": None, "median": None, "mad": None, "exceeding": exceeding,
         }
         if len(values) >= MIN_SUPPORT:
             middle = statistics.median(values)
@@ -606,6 +865,7 @@ class HistoryStore:
         )
         values = (feature["source"], age, now, now - BASELINE_DAYS * 86400, feature["session_id"])
         support = db.execute(f"SELECT COUNT(DISTINCT session_id) FROM ({eligible})", values).fetchone()[0]
+        exceeding = 0
         percentile = None
         if support >= MIN_SUPPORT:
             reached = db.execute(
@@ -613,11 +873,12 @@ class HistoryStore:
                 f"AND session_id IN ({eligible})",
                 (row["milestone"], age, now) + values,
             ).fetchone()[0]
+            exceeding = reached
             percentile = 100 * (1 - reached / support)
         return {
             "version": BASELINE_VERSION, "window": [0, age], "support": support,
             "confidence": confidence_label(support), "percentile": percentile,
-            "milestone": row["milestone"],
+            "exceeding": exceeding, "milestone": row["milestone"],
         }
     def _likelihood(self, db, feature):
         viewers, age = feature["viewers"], feature["age"]
@@ -671,8 +932,9 @@ class HistoryStore:
             unusual = [(name, result) for name, result in supported if result["percentile"] >= 97]
             if unusual:
                 name, result = max(unusual, key=lambda entry: entry[1]["percentile"])
+                _, _odds_text, _ = rarity_odds(result["support"], result.get("exceeding", 0))
                 candidates.append((
-                    "Early Rocket", f"{name} P{result['percentile']:.0f} at {age / 60:.1f} min",
+                    "Early Rocket", f"{name} {_odds_text} at {age / 60:.1f} min",
                     result["confidence"], result["support"],
                 ))
             elif not supported and age <= PROVISIONAL_ROCKET_AGE and viewers >= PROVISIONAL_ROCKET_VIEWERS:
@@ -688,14 +950,16 @@ class HistoryStore:
             if not velocity or velocity["percentile"] is None:
                 candidates.append(("Rising Fast", reason + " (fixed threshold)", "provisional", None))
             elif velocity["percentile"] >= 90:
+                _, _rf_odds, _ = rarity_odds(velocity["support"], velocity.get("exceeding", 0))
                 candidates.append((
-                    "Rising Fast", f"{reason}, P{velocity['percentile']:.0f} for age",
+                    "Rising Fast", f"{reason}, {_rf_odds} for age",
                     velocity["confidence"], velocity["support"],
                 ))
         context = assessment["follower_context"]
         if viewers >= HIT_VIEWERS and context and context["percentile"] is not None and context["percentile"] >= 97:
+            _, _bo_odds, _ = rarity_odds(context["support"], context.get("exceeding", 0))
             candidates.append((
-                "Breakout", f"P{context['percentile']:.0f} for age among similar follower counts",
+                "Breakout", f"{_bo_odds} for age among similar follower counts",
                 context["confidence"], context["support"],
             ))
         level = max([mark for mark in MILESTONES if viewers >= mark], default=0)
@@ -801,6 +1065,102 @@ class HistoryStore:
                 "JOIN observations o ON o.id=a.observation_id ORDER BY a.id DESC LIMIT ?",
                 (limit,),
             )]
+    def leaderboard_stats(self, source=None, bracket="Absolute"):
+        """Per-session aggregate stats for the leaderboard.
+
+        Returns a list of dicts, one per session that has at least one
+        viewer observation, sorted by peak viewers descending. Each row
+        carries the full breakdown so the user can eyeball what is significant.
+        """
+        with self._connect() as db:
+            feature_rows = db.execute(
+                "SELECT f.session_id, f.observed_at, f.age, f.first_seen_age, f.viewers, "
+                "f.prev_gap, f.vpm_recent, f.trend_vpm, f.accel, f.lifetime_vpm, "
+                "f.obs_count, f.quality, o.handle, o.nickname, o.display_name "
+                "FROM features f JOIN observations o ON o.id=f.observation_id "
+                "WHERE f.viewers IS NOT NULL ORDER BY f.session_id, f.observed_at"
+            ).fetchall()
+            milestone_rows = db.execute(
+                "SELECT session_id, milestone, above_age, above_at FROM milestones ORDER BY milestone"
+            ).fetchall()
+            outcome_rows = db.execute("SELECT session_id, status, result_json FROM outcomes").fetchall()
+            session_rows = db.execute("SELECT * FROM sessions").fetchall()
+
+        milestones_by_session = {}
+        for row in milestone_rows:
+            milestones_by_session.setdefault(row["session_id"], []).append(
+                (row["milestone"], row["above_age"], row["above_at"])
+            )
+        outcomes_by_session = {}
+        for row in outcome_rows:
+            try:
+                outcomes_by_session[row["session_id"]] = (row["status"], json.loads(row["result_json"] or "{}"))
+            except (ValueError, TypeError):
+                outcomes_by_session[row["session_id"]] = (row["status"], {})
+        sessions_by_id = {row["id"]: dict(row) for row in session_rows}
+
+        grouped = {}
+        for row in feature_rows:
+            grouped.setdefault(row["session_id"], []).append(row)
+
+        stats = []
+        for session_id, obs in grouped.items():
+            session = sessions_by_id.get(session_id, {})
+            source_name = session.get("source")
+            handle = next((r["handle"] for r in obs if r["handle"]), None)
+            nickname = next((r["nickname"] for r in obs if r["nickname"]), None)
+            display = handle or nickname or (obs[0]["display_name"] or "Unknown")
+            peak = max(r["viewers"] for r in obs)
+            peak_obs = next(r for r in obs if r["viewers"] == peak)
+            times = [r["observed_at"] for r in obs]
+            duration = max(times) - min(times)
+            intervals = [times[i + 1] - times[i] for i in range(len(times) - 1)]
+            max_interval = max(intervals) if intervals else 0.0
+            age_at_peak = peak_obs["age"]
+            if age_at_peak is None:
+                age_at_peak = peak_obs["observed_at"] - session.get("first_seen", peak_obs["observed_at"])
+            bracket_name = age_bracket(age_at_peak)
+            is_one_shot = len(obs) == 1
+            # A one-shot session gets its own "1-shot" label, but still matches
+            # its age bracket so it is never excluded from the age views.
+            display_bracket = "1-shot" if is_one_shot else (bracket_name or "unknown")
+            if source is not None and source_name != source:
+                continue
+            if bracket == "1-shot":
+                if not is_one_shot:
+                    continue
+            elif bracket != "Absolute" and bracket_name != bracket:
+                continue
+            milestones = milestones_by_session.get(session_id, [])
+            outcome_status, outcome = outcomes_by_session.get(session_id, ("unknown", {}))
+            stats.append({
+                "session_id": session_id,
+                "identity": display,
+                "handle": handle,
+                "nickname": nickname,
+                "source": source_name,
+                "bracket": display_bracket,
+                "age_at_peak": age_at_peak,
+                "duration": duration,
+                "peak": peak,
+                "max_interval": max_interval,
+                "peak_vpm": peak_obs["vpm_recent"],
+                "trend_vpm": peak_obs["trend_vpm"],
+                "accel": max((r["accel"] for r in obs if r["accel"] is not None), default=None),
+                "lifetime_vpm": peak_obs["lifetime_vpm"],
+                "milestones": [m for m, _a, _at in milestones],
+                "milestone_count": len(milestones),
+                "obs_count": len(obs),
+                "quality": obs[0]["quality"],
+                "status": outcome_status,
+                "seconds_to_peak": outcome.get("seconds_to_peak"),
+                "viewer_gain": outcome.get("viewer_gain"),
+                "last_to_peak_ratio": outcome.get("last_to_peak_ratio"),
+            })
+        stats.sort(key=lambda row: row["peak"], reverse=True)
+        for index, row in enumerate(stats, start=1):
+            row["rank"] = index
+        return stats
     def set_alert_state(self, alert_id, state):
         with self._connect() as db:
             db.execute("UPDATE alerts SET state=? WHERE id=?", (state, alert_id))
@@ -809,6 +1169,56 @@ class HistoryStore:
             db.executemany(
                 "UPDATE alerts SET delivered_at=? WHERE id=?", [(time.time(), item) for item in alert_ids]
             )
+    def identity_key(self, source, handle, nickname, creator_id=None):
+        identity = creator_id or handle or nickname or "unknown"
+        return f"{source}:{identity}"
+    def set_identity(self, source, handle, nickname, creator_id=None, priority=False, blocked=False):
+        key = self.identity_key(source, handle, nickname, creator_id)
+        # Single upsert write (no read in the transaction). A read-then-write
+        # sequence in a deferred transaction returns SQLITE_BUSY immediately
+        # under WAL when the pull worker commits in between, ignoring the busy
+        # timeout; one write statement acquires the lock upfront so the timeout
+        # (and retry) actually applies instead of raising "database is locked".
+        with self._connect() as db:
+            db.execute(
+                """
+                INSERT INTO identities (creator_key, handle, nickname, source, priority, blocked, added_at)
+                VALUES (?,?,?,?,?,?,?)
+                ON CONFLICT(creator_key) DO UPDATE SET
+                    handle=excluded.handle,
+                    nickname=excluded.nickname,
+                    source=excluded.source,
+                    priority=CASE WHEN excluded.priority=1 THEN 1 ELSE identities.priority END,
+                    blocked=CASE WHEN excluded.blocked=1 THEN 1 ELSE identities.blocked END
+                """,
+                (key, handle, nickname, source, int(bool(priority)), int(bool(blocked)), time.time()),
+            )
+        return key
+
+    def get_identity(self, creator_key):
+        with self._connect() as db:
+            row = db.execute("SELECT * FROM identities WHERE creator_key=?", (creator_key,)).fetchone()
+            return dict(row) if row else None
+    def list_identities(self):
+        with self._connect() as db:
+            return [dict(row) for row in db.execute("SELECT * FROM identities ORDER BY added_at DESC")]
+    def priority_keys(self):
+        with self._connect() as db:
+            return {
+                row["creator_key"]
+                for row in db.execute("SELECT creator_key FROM identities WHERE priority=1").fetchall()
+            }
+    def blocked_keys(self):
+        with self._connect() as db:
+            return {
+                row["creator_key"]
+                for row in db.execute("SELECT creator_key FROM identities WHERE blocked=1").fetchall()
+            }
+    def clear_identity(self, creator_key, field):
+        if field not in ("priority", "blocked"):
+            raise ValueError("field must be 'priority' or 'blocked'")
+        with self._connect() as db:
+            db.execute(f"UPDATE identities SET {field}=0 WHERE creator_key=?", (creator_key,))
     def evaluation_summary(self):
         with self._connect() as db:
             alerts = db.execute(
@@ -948,8 +1358,8 @@ class BackendClient:
         with self.opener.open(request, timeout=timeout) as response:
             return json.loads(response.read().decode("utf-8"))
 
-    def pull(self, source=SOURCE_TIKTOK):
-        query = urllib.parse.urlencode({"max_pages": MAX_PAGES})
+    def pull(self, source=SOURCE_BUZZCAST, max_pages=MAX_PAGES):
+        query = urllib.parse.urlencode({"max_pages": str(max_pages)})
         path = "/api/buzzcast/pull" if source == SOURCE_BUZZCAST else "/api/pull"
         return self._request(self.base_url, path + "?" + query, method="POST", body={}, timeout=180)
 
@@ -1002,22 +1412,48 @@ class DesktopMonitor:
         self.streams = []
         self.visible_rooms = {}
         self.hit_notified = set()
-        self.source_var = tk.StringVar(value=SOURCE_TIKTOK)
-        self.current_source = SOURCE_TIKTOK
+        # Keys already triggered the hit.mp3 sound for the cyan
+        # top-dweller band, so we only play it once per stream.
+        self.cyan_hit_notified = set()
+        self.source_var = tk.StringVar(value=SOURCE_BUZZCAST)
+        self.current_source = SOURCE_BUZZCAST
+        self.blacklist_var = tk.BooleanVar(value=True)
+        self.cutoff_var = tk.BooleanVar(value=False)
+        self.purge_down_threshold_var = tk.StringVar(value="2")
+        self.down_strikes = {}
         self.topmost_var = tk.BooleanVar(value=True)
         self.auto_refresh_var = tk.BooleanVar(value=True)
         self.max_followers_var = tk.StringVar(value="0")
         self.refresh_seconds_var = tk.StringVar(value=str(DEFAULT_REFRESH_SECONDS))
+        self.pages_var = tk.StringVar(value=str(MAX_PAGES))
+        # Rising-view filter: only show gold-and-up rarity streams
+        # (gold, cyan, coral, violet). Blue and grey are hidden from the
+        # UI but still recorded for data. Default on.
+        self.top_rarity_filter_var = tk.BooleanVar(value=True)
         self.view_var = tk.StringVar(value=VIEW_HOT)
         self.rows = {}
         self.last_success_at = None
         self.history_window = None
         self.history_error = None
+        self.priority_online = set()
+        self.blocked_keys_cache = set()
+        self.priority_keys_cache = set()
+        self.friends_tree = None
+        self.identity_menu = None
+        self._rarity_tooltip = None
+        self._rarity_tooltip_label = None
+        self._rarity_tooltip_text = None
+        self.stats_window = None
+        self.stats_tree = None
+        self.stats_records = []
+        self.stats_sort_key = "peak"
+        self.stats_sort_reverse = True
         try:
             self.history = HistoryStore(app_data_directory() / "history.sqlite3")
         except (OSError, RuntimeError, sqlite3.Error) as error:
             self.history = None
             self.history_error = str(error)
+        self._load_identity_caches()
 
         root.title("LIVE Monitor")
         root.geometry("440x820")
@@ -1057,12 +1493,37 @@ class DesktopMonitor:
         style.map("Treeview", background=[("selected", "#414250")])
 
     def _build_widgets(self):
-        outer = ttk.Frame(self.root, padding=10)
-        outer.pack(fill="both", expand=True)
+        self.notebook = ttk.Notebook(self.root)
+        self.notebook.pack(fill="both", expand=True)
+        outer = ttk.Frame(self.notebook, padding=10)
+        self.notebook.add(outer, text="Monitor")
 
         header = ttk.Frame(outer)
         header.pack(fill="x")
         ttk.Label(header, text="LIVE Monitor", font=("Segoe UI", 15, "bold")).pack(side="left")
+        ttk.Checkbutton(
+            header,
+            text="blacklist mode",
+            variable=self.blacklist_var,
+            command=self.render_streams,
+        ).pack(side="left", padx=(16, 0))
+        ttk.Checkbutton(
+            header,
+            text="7m cutoff",
+            variable=self.cutoff_var,
+            command=self.render_streams,
+        ).pack(side="left", padx=(0, 16))
+        ttk.Label(header, text="purge down after").pack(side="left", padx=(0, 4))
+        self.purge_down_entry = ttk.Entry(
+            header,
+            textvariable=self.purge_down_threshold_var,
+            width=3,
+        )
+        self.purge_down_entry.pack(side="left")
+        self.purge_down_threshold_var.trace_add(
+            "write", lambda *_: self.render_streams()
+        )
+        ttk.Label(header, text="down moves").pack(side="left", padx=(4, 16))
         ttk.Checkbutton(
             header,
             text="Always on top",
@@ -1091,6 +1552,7 @@ class DesktopMonitor:
         view_combo.pack(side="left", padx=(8, 0))
         view_combo.bind("<<ComboboxSelected>>", lambda _event: self.render_streams())
         ttk.Button(view_row, text="Alerts", command=self.show_alert_history).pack(side="right")
+        ttk.Button(view_row, text="Stats", command=self.show_stats_window).pack(side="right", padx=(0, 0))
 
         controls = ttk.Frame(outer)
         controls.pack(fill="x", pady=(6, 6))
@@ -1099,8 +1561,19 @@ class DesktopMonitor:
         ttk.Label(controls, text="Refresh seconds").grid(row=0, column=2, sticky="w")
         refresh_entry = ttk.Entry(controls, textvariable=self.refresh_seconds_var, width=7)
         refresh_entry.grid(row=0, column=3, padx=(6, 0))
-        refresh_entry.bind("<Return>", lambda _event: self.schedule_auto_refresh())
-        refresh_entry.bind("<FocusOut>", lambda _event: self.schedule_auto_refresh())
+        refresh_entry.bind("<Return>", lambda _event: self._normalize_refresh())
+        refresh_entry.bind("<FocusOut>", lambda _event: self._normalize_refresh())
+        ttk.Label(controls, text="Pages").grid(row=0, column=4, sticky="w", padx=(10, 0))
+        pages_entry = ttk.Entry(controls, textvariable=self.pages_var, width=7)
+        pages_entry.grid(row=0, column=5, padx=(6, 0))
+        pages_entry.bind("<Return>", lambda _event: self._normalize_pages())
+        pages_entry.bind("<FocusOut>", lambda _event: self._normalize_pages())
+        ttk.Checkbutton(
+            controls,
+            text="Gold+ only (hide blue/grey)",
+            variable=self.top_rarity_filter_var,
+            command=self.render_streams,
+        ).grid(row=0, column=6, padx=(14, 0), sticky="w")
         ttk.Checkbutton(
             controls,
             text="Auto",
@@ -1121,7 +1594,7 @@ class DesktopMonitor:
 
         table_frame = ttk.Frame(outer)
         table_frame.pack(fill="both", expand=True)
-        columns = ("creator", "viewers", "duration", "followers", "change", "vpm", "rarity")
+        columns = ("creator", "rarity", "viewers", "duration", "followers", "change", "vpm")
         self.tree = ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="browse")
         self.tree.heading("creator", text="LIVE")
         self.tree.heading("viewers", text="VIEWERS")
@@ -1131,7 +1604,7 @@ class DesktopMonitor:
         self.tree.column("viewers", width=70, minwidth=58, anchor="e", stretch=False)
         self.tree.column("duration", width=84, minwidth=75, anchor="center", stretch=False)
         self.tree.column("followers", width=86, minwidth=68, anchor="e", stretch=False)
-        for name, title, width in (("change", "CHANGE", 58), ("vpm", "PER MIN", 58), ("rarity", "RARITY", 54)):
+        for name, title, width in (("change", "CHANGE", 58), ("vpm", "PER MIN", 58), ("rarity", "RARITY", 88)):
             self.tree.heading(name, text=title)
             self.tree.column(name, width=width, minwidth=48, anchor="e", stretch=False)
         self.tree.configure(displaycolumns=("creator", "viewers", "duration", "followers"))
@@ -1139,9 +1612,20 @@ class DesktopMonitor:
         self.tree.tag_configure("hit", foreground="#53c8ff")
         self.tree.tag_configure("high", foreground="#ffc857")
         self.tree.tag_configure("top", foreground="#ff718a")
+        self.tree.tag_configure("up", foreground="#5fe37a")
+        self.tree.tag_configure("down", foreground="#ff6b6b")
+        for _band, _col in (("rarity_muted", RARITY_GREY), ("rarity_blue", RARITY_BLUE),
+                            ("rarity_gold", RARITY_GOLD), ("rarity_cyan", RARITY_CYAN),
+                            ("rarity_coral", RARITY_CORAL),
+                            ("rarity_violet", RARITY_VIOLET)):
+            self.tree.tag_configure(_band, foreground=_col)
         self.tree.bind("<Double-1>", self.open_selected_stream)
+        self.tree.bind("<Motion>", self._show_rarity_tooltip)
+        self.tree.bind("<Leave>", self._hide_rarity_tooltip)
+        self.tree.bind("<MouseWheel>", self._hide_rarity_tooltip)
         self.tree.bind("<<TreeviewSelect>>", self.show_details)
-        scrollbar = ttk.Scrollbar(table_frame, orient="vertical", command=self.tree.yview)
+        self.tree.bind("<Button-3>", self.show_identity_menu)
+        scrollbar = ttk.Scrollbar(table_frame, orient="vertical", command=self._tree_scroll)
         self.tree.configure(yscrollcommand=scrollbar.set)
         self.tree.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
@@ -1156,6 +1640,36 @@ class DesktopMonitor:
         self.stale_label.pack(fill="x")
         self.status_label = ttk.Label(outer, text="Starting local feed service…", wraplength=410)
         self.status_label.pack(fill="x", pady=(8, 0))
+
+        friends = ttk.Frame(self.notebook, padding=10)
+        self.notebook.add(friends, text="Friends")
+        ttk.Label(
+            friends,
+            text="Priority identities. Right-click a stream on the Monitor tab to tag or block.",
+            wraplength=410,
+        ).pack(fill="x", pady=(0, 6))
+        friends_columns = ("name", "source", "status", "priority", "blocked")
+        self.friends_tree = ttk.Treeview(friends, columns=friends_columns, show="headings", selectmode="browse")
+        self.friends_tree.heading("name", text="IDENTITY")
+        self.friends_tree.heading("source", text="SOURCE")
+        self.friends_tree.heading("status", text="STATUS")
+        self.friends_tree.heading("priority", text="PRIORITY")
+        self.friends_tree.heading("blocked", text="BLOCKED")
+        self.friends_tree.column("name", width=150, minwidth=90, anchor="w", stretch=True)
+        self.friends_tree.column("source", width=110, minwidth=80, anchor="w", stretch=False)
+        self.friends_tree.column("status", width=90, minwidth=70, anchor="w", stretch=False)
+        self.friends_tree.column("priority", width=70, minwidth=55, anchor="center", stretch=False)
+        self.friends_tree.column("blocked", width=70, minwidth=55, anchor="center", stretch=False)
+        self.friends_tree.tag_configure("online", foreground="#53c8ff")
+        self.friends_tree.tag_configure("offline", foreground="#b7bac4")
+        self.friends_tree.bind("<Double-1>", self.open_friend_stream)
+        self.friends_tree.bind("<Button-3>", self.show_friend_menu)
+        friends_scroll = ttk.Scrollbar(friends, orient="vertical", command=self.friends_tree.yview)
+        self.friends_tree.configure(yscrollcommand=friends_scroll.set)
+        self.friends_tree.pack(side="left", fill="both", expand=True)
+        friends_scroll.pack(side="right", fill="y")
+        ttk.Button(friends, text="Refresh", command=self.refresh_friends).pack(fill="x", pady=(6, 0))
+        self.refresh_friends()
 
     def _connect_backend(self):
         client = BackendClient(self.module_root)
@@ -1207,16 +1721,17 @@ class DesktopMonitor:
     def _pull_worker(self, source):
         started = time.time()
         data, failure, report = None, None, None
+        max_pages = self.max_pages()
         try:
-            data = self.backend.pull(source)
+            data = self.backend.pull(source, max_pages=max_pages)
         except Exception as error:
             failure = str(error)
         if self.history:
             try:
                 if failure is None:
-                    report = self.history.record_success(source, data, started)
+                    report = self.history.record_success(source, data, started, blacklist=self.blacklist_var.get(), max_pages=max_pages)
                 else:
-                    self.history.record_failure(source, started, failure)
+                    self.history.record_failure(source, started, failure, max_pages=max_pages)
                 self.history_error = None
             except Exception as error:
                 self.history_error = str(error)
@@ -1233,14 +1748,19 @@ class DesktopMonitor:
         source = source or self.source_var.get()
         if error:
             retained = f" Showing retained {self.current_source} data." if self.streams else ""
-            self.status_label.configure(text=f"{source} refresh failed: {error}{retained}")
-            self.schedule_auto_refresh()
+            backoff = max(self.refresh_seconds(), RETRY_BACKOFF_SECONDS)
+            self.status_label.configure(
+                text=f"{source} refresh failed: {error}{retained} "
+                f"(retrying in {backoff}s)"
+            )
+            self.schedule_auto_refresh(force_seconds=backoff)
             return
         self.current_source = source
         self.last_success_at = time.time()
         self.streams = data.get("streams") or []
         self.streams.sort(key=lambda stream: room_viewers(stream_room(stream, source)), reverse=True)
         self.rows = report["rows"] if report else {}
+        self._update_down_strikes()
         if report:
             self.calibration_label.configure(text=report["calibration"])
             self.deliver_alerts(report["alerts"])
@@ -1248,6 +1768,8 @@ class DesktopMonitor:
             self.calibration_label.configure(text="History unavailable; fixed-threshold alerts only (provisional).")
             self.deliver_fallback_hits(source)
         self.render_streams()
+        self.check_priority_online(source)
+        self.check_cyan_hits(source)
         if self.history_window is not None and self.history_window.winfo_exists():
             self.refresh_alert_history()
         pulled_at = data.get("pulled_at")
@@ -1260,6 +1782,15 @@ class DesktopMonitor:
             text=f"{len(self.visible_rooms)} shown / {len(self.streams)} active · updated {pulled_time}{warning}"
         )
         self.schedule_auto_refresh()
+    def _update_down_strikes(self):
+        for room_id, row in self.rows.items():
+            features = row.get("features") or {}
+            delta = features.get("delta_since_last")
+            if delta is None or delta >= 0:
+                self.down_strikes[room_id] = 0
+            else:
+                self.down_strikes[room_id] = self.down_strikes.get(room_id, 0) + 1
+
     def deliver_alerts(self, alerts):
         fresh = [alert for alert in alerts if not alert["startup"]]
         if not fresh:
@@ -1286,9 +1817,20 @@ class DesktopMonitor:
             self.history_error = str(error)
     def deliver_fallback_hits(self, source):
         hits = []
+        blocked = self.blocked_keys_cache
         for stream in self.streams:
             room = stream_room(stream, source)
             key = f"{source}:{room_identifier(room, stream)}"
+            if (
+                self.blacklist_var.get()
+                and source == SOURCE_BUZZCAST
+                and is_blacklisted_title(room.get("title") or stream_title(stream, room))
+            ):
+                continue
+            if blocked:
+                _ikey, _display, _handle, _nick, _cid = identity_from_stream(source, stream, room)
+                if _ikey in blocked:
+                    continue
             if not passes_follower_limit(room_followers(room), self.maximum_followers()):
                 continue
             if room_viewers(room) >= HIT_VIEWERS and key not in self.hit_notified:
@@ -1306,12 +1848,14 @@ class DesktopMonitor:
         scroll_position = self.tree.yview()[0]
         for item in self.tree.get_children():
             self.tree.delete(item)
+        self._hide_rarity_tooltip()
         self.visible_rooms.clear()
         maximum = self.maximum_followers()
         source = self.current_source
+        blocked = self.blocked_keys_cache
         rising_view = self.view_var.get() == VIEW_RISING
         self.tree.configure(displaycolumns=(
-            ("creator", "viewers", "duration", "change", "vpm", "rarity")
+            ("creator", "rarity", "viewers", "duration", "change", "vpm")
             if rising_view else ("creator", "viewers", "duration", "followers")
         ))
         ordered = self.streams
@@ -1322,11 +1866,19 @@ class DesktopMonitor:
                 if not row:
                     continue
                 trend = row["features"]["trend_vpm"] or 0
-                percentile = self.best_percentile(row["assessment"])
+                _rname, rarity = self.best_rarity(row["assessment"])
+                rarity_score = None
+                if rarity is not None:
+                    _s = rarity["support"]
+                    _e = rarity.get("exceeding", 0)
+                    if _s >= MIN_SUPPORT:
+                        rarity_score = math.log10((_s + 1) / (_e + 1))
                 alerted = bool(row["reason"]) and not row["reason"].endswith("viewers (fixed threshold)")
-                if alerted or trend > 0 or (percentile or 0) >= 90:
-                    ranked.append(((alerted, percentile or 0, trend), stream))
+                if alerted or trend > 0 or (rarity_score or 0) >= 1.0:
+                    ranked.append(((alerted, rarity_score or 0, trend), stream))
             ordered = [stream for _, stream in sorted(ranked, key=lambda entry: entry[0], reverse=True)]
+        now = time.time()
+        top3_ids = {id(s) for s in ordered[:3]} if (rising_view and self.cutoff_var.get()) else None
         for stream in ordered:
             room = stream_room(stream, source)
             followers = room_followers(room)
@@ -1335,35 +1887,97 @@ class DesktopMonitor:
             identifier = room_identifier(room, stream)
             if not identifier:
                 continue
+            row = self.rows.get(identifier)
+            features = row["features"] if row else {}
+            delta = features.get("delta_since_last")
+            if (
+                self.blacklist_var.get()
+                and source == SOURCE_BUZZCAST
+                and is_blacklisted_title(room.get("title") or stream_title(stream, room))
+            ):
+                continue
+            if blocked:
+                _key, _display, _handle, _nick, _cid = identity_from_stream(source, stream, room)
+                if _key in blocked:
+                    continue
+            threshold = self.purge_down_threshold()
+            if threshold > 0 and self.down_strikes.get(identifier, 0) >= threshold:
+                continue
+            if top3_ids is not None:
+                start = epoch_seconds(room.get("start_time"))
+                age = (now - start) if start is not None else None
+                if age is not None and age > CUTOFF_AGE_SECONDS and id(stream) not in top3_ids:
+                    continue
             owner = room.get("owner") or {}
             creator = owner.get("display_id") or owner.get("nickname") or "Unknown"
             viewers = room_viewers(room)
             viewer_text = "?" if optional_int(room.get("user_count")) is None else f"{viewers:,}"
-            row = self.rows.get(identifier)
-            features = row["features"] if row else {}
             change = features.get("delta_1m")
             if change is None:
                 change = features.get("delta_3m")
             trend = features.get("trend_vpm")
             if trend is None:
                 trend = features.get("vpm_recent")
-            percentile = self.best_percentile(row["assessment"]) if row else None
+            rarity_name, rarity = self.best_rarity(row["assessment"]) if row else (None, None)
+            rarity_value = None
+            rarity_tag = None
+            rarity_band_colour = None
+            if rarity is not None:
+                _sup = rarity["support"]
+                _exc = rarity.get("exceeding", 0)
+                if _sup >= MIN_SUPPORT:
+                    rarity_value = rarity_text(_sup, _exc)
+                    rarity_band_colour = rarity_band(_sup, _exc, trend is not None and trend > 0)
+                    rarity_tag = RARITY_TAG_BY_COLOR.get(
+                        rarity_band_colour,
+                        "rarity_muted",
+                    )
+            # Gold+ filter: in the Rising view, hide streams whose rarity
+            # band is blue or grey (below gold). They are still recorded
+            # for data - this only gates UI display.
+            if (
+                rising_view
+                and self.top_rarity_filter_var.get()
+                and (rarity_band_colour is None or rarity_band_colour in (RARITY_BLUE, RARITY_GREY))
+            ):
+                continue
             follower_text = "?" if followers is None else f"{followers:,}"
             creator_text = f"@{creator}" if source == SOURCE_TIKTOK else creator
             iid = ("buzzcast-" if source == SOURCE_BUZZCAST else "tiktok-") + identifier
             if iid in self.visible_rooms:
                 continue
+            if rising_view:
+                tags = (rarity_tag or "rarity_muted",)
+            else:
+                tags = (viewer_band(viewers),)
+            v_arrow = ""
+            if delta is not None:
+                if delta > 0:
+                    v_arrow = "▲"
+                    if not rising_view:
+                        tags = (viewer_band(viewers), "up")
+                elif delta < 0:
+                    v_arrow = "▼"
+                    if not rising_view:
+                        tags = (viewer_band(viewers), "down")
+            h_arrow = ""
+            if trend is not None:
+                h_arrow = "▶" if trend > 0 else "◀" if trend < 0 else ""
+            arrows = (v_arrow + h_arrow).strip()
+            if arrows:
+                viewer_text = f"{viewer_text} {arrows}"
             self.tree.insert(
                 "",
                 "end",
                 iid=iid,
                 values=(
-                    creator_text, viewer_text, duration_text(room.get("start_time")), follower_text,
+                    creator_text,
+                    "—" if rarity_value is None else rarity_value,
+                    viewer_text, duration_text(room.get("start_time")), follower_text,
                     "—" if change is None else f"{change:+,}",
                     "—" if trend is None else f"{trend:+,.0f}",
-                    "—" if percentile is None else f"P{percentile:.0f}",
                 ),
-                tags=(viewer_band(viewers),),
+                tags=tags,
             )
             self.visible_rooms[iid] = room
         kept = [item for item in selected if item in self.visible_rooms]
@@ -1371,13 +1985,106 @@ class DesktopMonitor:
             self.tree.selection_set(kept)
         self.tree.update_idletasks()
         self.tree.yview_moveto(scroll_position)
-    def best_percentile(self, assessment):
-        values = [
-            assessment[name]["percentile"]
-            for name in ("level", "velocity", "acceleration", "milestone")
-            if assessment.get(name) and assessment[name]["percentile"] is not None
-        ]
-        return max(values, default=None)
+
+    def best_rarity(self, assessment):
+        """Return (name, result) of the rarest signal among level, velocity,
+        acceleration and milestone timing. Excludes follower_context. Returns
+        (None, None) when no signal has a usable score."""
+        best_name = None
+        best_result = None
+        best_score = None
+        for name in ("level", "velocity", "acceleration", "milestone"):
+            result = assessment.get(name)
+            if not result:
+                continue
+            support = result.get("support")
+            exceeding = result.get("exceeding")
+            if support is None or exceeding is None or support < MIN_SUPPORT:
+                continue
+            score = math.log10((support + 1) / (exceeding + 1))
+            if best_score is None or score > best_score:
+                best_name, best_result, best_score = name, result, score
+        return best_name, best_result
+
+    def _tree_scroll(self, action, *args):
+        self._hide_rarity_tooltip()
+        self.tree.yview(action, *args)
+
+    def _show_rarity_tooltip(self, event):
+        if self.view_var.get() != VIEW_RISING:
+            self._hide_rarity_tooltip()
+            return
+        column = self.tree.identify_column(event.x)
+        if column != "7":
+            self._hide_rarity_tooltip()
+            return
+        iid = self.tree.identify_row(event.y)
+        if not iid:
+            self._hide_rarity_tooltip()
+            return
+        row = self.rows.get(iid.split("-", 1)[1])
+        if not row:
+            self._hide_rarity_tooltip()
+            return
+        name, result = self.best_rarity(row["assessment"])
+        if not result:
+            self._hide_rarity_tooltip()
+            return
+        label = RARITY_LABELS.get(name, name)
+        text = rarity_tooltip(result, label)
+        if not text:
+            self._hide_rarity_tooltip()
+            return
+        if self._rarity_tooltip is not None and self._rarity_tooltip_text == text:
+            # already showing this exact tooltip; just reposition
+            x = event.x_root + 14
+            y = event.y_root + 14
+            _w = self.root.winfo_width()
+            _h = self.root.winfo_height()
+            _tw = self._rarity_tooltip.winfo_reqwidth()
+            _th = self._rarity_tooltip.winfo_reqheight()
+            if x + _tw > _w + self.root.winfo_x():
+                x = event.x_root - _tw - 6
+            if y + _th > _h + self.root.winfo_y():
+                y = event.y_root - _th - 6
+            self._rarity_tooltip.wm_geometry(f"+{x}+{y}")
+            return
+        self._hide_rarity_tooltip()
+        win = tk.Toplevel(self.root)
+        win.wm_overrideredirect(True)
+        win.wm_attributes("-topmost", True)
+        label_widget = ttk.Label(
+            win, text=text, justify="left", wraplength=280,
+            background="#1f2330", foreground="#e8eaf0", padding=(6, 4),
+            borderwidth=1, relief="solid"
+        )
+        label_widget.pack()
+        x = event.x_root + 14
+        y = event.y_root + 14
+        # keep it on screen
+        _w = self.root.winfo_width()
+        _h = self.root.winfo_height()
+        _tw = win.winfo_reqwidth()
+        _th = win.winfo_reqheight()
+        if x + _tw > _w + self.root.winfo_x():
+            x = event.x_root - _tw - 6
+        if y + _th > _h + self.root.winfo_y():
+            y = event.y_root - _th - 6
+        win.wm_geometry(f"+{x}+{y}")
+        self._rarity_tooltip = win
+        self._rarity_tooltip_label = label_widget
+        self._rarity_tooltip_text = text
+
+    def _hide_rarity_tooltip(self, _event=None):
+        if self._rarity_tooltip is not None:
+            try:
+                self._rarity_tooltip.destroy()
+            except tk.TclError:
+                pass
+            self._rarity_tooltip = None
+            self._rarity_tooltip_label = None
+            self._rarity_tooltip_text = None
+
     def show_details(self, _event=None):
         selected = self.tree.selection()
         if not selected:
@@ -1393,7 +2100,11 @@ class DesktopMonitor:
             result = assessment.get(name)
             if not result:
                 continue
-            rank = "n/a" if result["percentile"] is None else f"P{result['percentile']:.0f}"
+            if result.get("percentile") is None:
+                rank = "n/a"
+            else:
+                _, _odds, _ = rarity_odds(result.get("support", 0), result.get("exceeding", 0))
+                rank = _odds
             low, high = result["window"]
             parts.append(
                 f"{name.replace('_', ' ')} {rank} ({result['confidence']}, {result['support']} sessions, "
@@ -1408,13 +2119,223 @@ class DesktopMonitor:
         if row["reason"]:
             parts.append(f"Latest alert: {row['reason']}")
         self.detail_label.configure(text=" · ".join(parts))
+    def show_identity_menu(self, event):
+        iid = self.tree.identify_row(event.y)
+        if not iid:
+            return
+        self.tree.selection_set(iid)
+        room = self.visible_rooms.get(iid)
+        if room is None:
+            return
+        source = self.current_source
+        key, display, handle, nickname, creator_id = identity_from_stream(source, {}, room)
+        record = self.history.get_identity(key) if self.history else None
+        menu = tk.Menu(self.root, tearoff=0)
+        is_priority = bool(record and record["priority"])
+        is_blocked = bool(record and record["blocked"])
+        if is_priority:
+            menu.add_command(label="Remove priority", command=lambda: self.set_priority(key, display, handle, nickname, creator_id, source, False))
+        else:
+            menu.add_command(label="Set priority", command=lambda: self.set_priority(key, display, handle, nickname, creator_id, source, True))
+        menu.add_separator()
+        if is_blocked:
+            menu.add_command(label="Unblock", command=lambda: self.set_block(key, display, handle, nickname, creator_id, source, False))
+        else:
+            menu.add_command(label="Block", command=lambda: self.set_block(key, display, handle, nickname, creator_id, source, True))
+        menu.add_separator()
+        menu.add_command(label="Open in new window", command=lambda: self.open_room(room, new_window=True))
+        menu.tk_popup(event.x_root, event.y_root)
+    def _load_identity_caches(self):
+        """Snapshot blocked/priority keys into memory so the UI never blocks on
+        a DB read during render. Refreshed after every identity write."""
+        if self.history is None:
+            self.blocked_keys_cache = set()
+            self.priority_keys_cache = set()
+            return
+        try:
+            self.blocked_keys_cache = self.history.blocked_keys()
+            self.priority_keys_cache = self.history.priority_keys()
+        except sqlite3.Error:
+            pass
+
+    def _run_identity_write(self, write_fn):
+        """Run a DB identity mutation off the main thread, then refresh the UI.
+
+        Blocking writes on the Tk thread freezes the app when the pull worker
+        holds the SQLite write lock; this keeps the UI responsive.
+        """
+        def worker():
+            try:
+                write_fn()
+            except Exception as error:
+                self.history_error = str(error)
+            try:
+                self.root.after(0, self._refresh_after_identity)
+            except tk.TclError:
+                pass
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _refresh_after_identity(self):
+        self._load_identity_caches()
+        self.refresh_friends()
+        self.render_streams()
+
+    def set_priority(self, key, display, handle, nickname, creator_id, source, on):
+        if self.history:
+            self._run_identity_write(
+                lambda: self.history.set_identity(source, handle, nickname, creator_id, priority=on)
+            )
+    def set_block(self, key, display, handle, nickname, creator_id, source, on):
+        if self.history:
+            self._run_identity_write(
+                lambda: self.history.set_identity(source, handle, nickname, creator_id, blocked=on)
+            )
+    def refresh_friends(self):
+        if self.friends_tree is None:
+            return
+        selected = self.friends_tree.selection()
+        scroll_position = self.friends_tree.yview()[0]
+        for item in self.friends_tree.get_children():
+            self.friends_tree.delete(item)
+        self.friend_records = {}
+        if not self.history:
+            return
+        try:
+            identities = self.history.list_identities()
+        except sqlite3.Error:
+            return
+        online = self.priority_online
+        for record in identities:
+            iid = record["creator_key"]
+            name = record["handle"] or record["nickname"] or record["creator_key"]
+            status = "online" if iid in online else "offline"
+            self.friend_records[iid] = record
+            self.friends_tree.insert(
+                "", "end", iid=iid,
+                values=(name, record["source"], status.upper(), "yes" if record["priority"] else "", "yes" if record["blocked"] else ""),
+                tags=(status,),
+            )
+        kept = [item for item in selected if item in self.friend_records]
+        if kept:
+            self.friends_tree.selection_set(kept)
+        self.friends_tree.yview_moveto(scroll_position)
+    def show_friend_menu(self, event):
+        iid = self.friends_tree.identify_row(event.y)
+        if not iid:
+            return
+        self.friends_tree.selection_set(iid)
+        record = self.friend_records.get(iid)
+        if not record:
+            return
+        menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(label="Toggle priority", command=lambda: self.toggle_friend(iid, "priority"))
+        menu.add_command(label="Toggle block", command=lambda: self.toggle_friend(iid, "blocked"))
+        menu.add_separator()
+        menu.add_command(label="Remove identity", command=lambda: self.remove_friend(iid))
+        menu.tk_popup(event.x_root, event.y_root)
+    def toggle_friend(self, iid, field):
+        record = self.friend_records.get(iid)
+        if not record or not self.history:
+            return
+        on = not bool(record[field])
+        self._run_identity_write(
+            lambda: self.history.set_identity(
+                record["source"], record["handle"], record["nickname"], None,
+                priority=on if field == "priority" else False,
+                blocked=on if field == "blocked" else False,
+            )
+        )
+    def remove_friend(self, iid):
+        if not self.history:
+            return
+        self._run_identity_write(
+            lambda: (self.history.clear_identity(iid, "priority"),
+                     self.history.clear_identity(iid, "blocked"))
+        )
+    def open_friend_stream(self, _event=None):
+        selected = self.friends_tree.selection()
+        if not selected:
+            return
+        record = self.friend_records.get(selected[0])
+        if not record:
+            return
+        room = {
+            "id_str": record["creator_key"],
+            "share_url": None,
+            "owner": {"display_id": record["handle"], "nickname": record["nickname"]},
+        }
+        self.open_room(room)
+    def notify_priority_online(self, key, display):
+        if key in self.priority_online:
+            return
+        self.priority_online.add(key)
+        self.hit_label.configure(text=f"FRIEND ONLINE: {display}", wraplength=410)
+        play_friend_sound()
+        try:
+            self.root.bell()
+        except tk.TclError:
+            pass
+    def check_priority_online(self, source):
+        if self.history is None:
+            return
+        priority_keys = self.priority_keys_cache
+        blocked_keys = self.blocked_keys_cache
+        if not priority_keys:
+            self.priority_online.clear()
+            self.refresh_friends()
+            return
+        online = set()
+        for stream in self.streams:
+            key, display, _handle, _nick, _cid = identity_from_stream(source, stream)
+            if key in priority_keys and key not in blocked_keys:
+                online.add(key)
+                self.notify_priority_online(key, display)
+        self.priority_online = online
+        self.refresh_friends()
+    def check_cyan_hits(self, source):
+        """Play hit.mp3 once per stream when its rarity band is cyan
+        (odds >= 500 or >= 1000 with no growth) - the top-dweller tier.
+        Best-effort; never raises. Streams are still recorded for data
+        regardless of whether the sound plays."""
+        hits = []
+        for stream in self.streams:
+            room = stream_room(stream, source)
+            identifier = room_identifier(room, stream)
+            if not identifier:
+                continue
+            key = f"{source}:{identifier}"
+            if key in self.cyan_hit_notified:
+                continue
+            row = self.rows.get(identifier)
+            if not row:
+                continue
+            _rname, rarity = self.best_rarity(row["assessment"])
+            if not rarity:
+                continue
+            _sup = rarity.get("support")
+            _exc = rarity.get("exceeding")
+            if _sup is None or _exc is None or _sup < MIN_SUPPORT:
+                continue
+            trend = row["features"].get("trend_vpm") or 0
+            if rarity_band(_sup, _exc, trend > 0) == RARITY_CYAN:
+                self.cyan_hit_notified.add(key)
+                owner = room.get("owner") or {}
+                hits.append(
+                    owner.get("display_id") or owner.get("nickname") or "LIVE"
+                )
+        if hits:
+            self.hit_label.configure(
+                text=f"CYAN TOP-DWELLER: {', '.join(hits)}", wraplength=410
+            )
+            play_hit_sound()
+            try:
+                self.root.bell()
+            except tk.TclError:
+                pass
     def update_staleness(self):
         if self.last_success_at is None:
             return
-        try:
-            refresh = int(self.refresh_seconds_var.get())
-        except ValueError:
-            refresh = DEFAULT_REFRESH_SECONDS
+        refresh = self.refresh_seconds()
         age = time.time() - self.last_success_at
         state = "STALE" if age > max(180, refresh * 2) else "Fresh"
         self.stale_label.configure(text=f"{state}: {self.current_source} data is {age:.0f}s old.")
@@ -1424,6 +2345,40 @@ class DesktopMonitor:
             return max(0, int(self.max_followers_var.get() or "0"))
         except ValueError:
             return 0
+
+    def purge_down_threshold(self):
+        try:
+            return max(0, int(self.purge_down_threshold_var.get() or "0"))
+        except ValueError:
+            return 0
+
+    def max_pages(self):
+        """Requested page count for the next pull, clamped to 0-1000.
+        0 means fetch until the source reports no more (endPage / HasMore
+        is false). Falls back to MAX_PAGES when the input is not a number."""
+        try:
+            pages = int(self.pages_var.get().strip())
+        except (ValueError, AttributeError):
+            return int(MAX_PAGES)
+        return max(0, min(1000, pages))
+
+    def _normalize_pages(self):
+        self.pages_var.set(str(self.max_pages()))
+
+    def refresh_seconds(self):
+        """Requested refresh interval in seconds, clamped to 0-86400.
+        0 means minimum-latency: re-pull as soon as the current pull
+        completes (no idle wait). Falls back to DEFAULT_REFRESH_SECONDS
+        when the input is not a number."""
+        try:
+            seconds = int(self.refresh_seconds_var.get().strip())
+        except (ValueError, AttributeError):
+            return DEFAULT_REFRESH_SECONDS
+        return max(MIN_REFRESH_SECONDS, min(86400, seconds))
+
+    def _normalize_refresh(self):
+        self.refresh_seconds_var.set(str(self.refresh_seconds()))
+        self.schedule_auto_refresh()
 
     def update_durations(self):
         if self.closed:
@@ -1444,23 +2399,24 @@ class DesktopMonitor:
         if room is None:
             return
         self.open_room(room)
-    def open_room(self, room):
+    def open_room(self, room, new_window=False):
         owner = room.get("owner") or {}
+        mode = "new window" if new_window else "new tab"
         if room.get("_source") == SOURCE_BUZZCAST:
             try:
-                open_url_in_existing_chrome(room.get("share_url"))
+                open_url_in_existing_chrome(room.get("share_url"), new_window=new_window)
             except (OSError, RuntimeError, ValueError) as error:
                 self.status_label.configure(text=str(error))
                 return False
-            self.status_label.configure(text="Opened BuzzCast LIVE in a new tab in your existing Chrome window.")
+            self.status_label.configure(text=f"Opened BuzzCast LIVE in a {mode} in your existing Chrome.")
             return True
         handle = owner.get("display_id")
         try:
-            open_live_in_existing_chrome(handle)
+            open_url_in_existing_chrome(live_url(handle), new_window=new_window)
         except (OSError, RuntimeError, ValueError) as error:
             self.status_label.configure(text=str(error))
             return False
-        self.status_label.configure(text=f"Opened @{handle} in a new tab in your existing Chrome window.")
+        self.status_label.configure(text=f"Opened @{handle} in a {mode} in your existing Chrome.")
         return True
     def show_alert_history(self):
         if self.history is None:
@@ -1534,18 +2490,164 @@ class DesktopMonitor:
             return
         self.refresh_alert_history()
 
-    def schedule_auto_refresh(self):
+    STATS_COLUMNS = (
+        ("rank", "#", 34, True),
+        ("identity", "IDENTITY", 120, False),
+        ("source", "SOURCE", 96, False),
+        ("bracket", "BRACKET", 70, False),
+        ("age_at_peak", "AGE@PEAK", 78, True),
+        ("duration", "DURATION", 84, True),
+        ("peak", "PEAK", 70, True),
+        ("max_interval", "MAX GAP", 78, True),
+        ("peak_vpm", "PEAK VPM", 78, True),
+        ("trend_vpm", "TREND VPM", 82, True),
+        ("accel", "ACCEL", 70, True),
+        ("milestones", "MILESTONES", 96, False),
+        ("obs_count", "OBS", 50, True),
+        ("status", "STATUS", 80, False),
+    )
+
+    def show_stats_window(self):
+        if self.history is None:
+            messagebox.showinfo("LIVE Monitor", "History is unavailable.", parent=self.root)
+            return
+        if self.stats_window is not None and self.stats_window.winfo_exists():
+            self.stats_window.lift()
+            self.refresh_stats_window()
+            return
+        window = tk.Toplevel(self.root)
+        window.title("Stats Leaderboard")
+        window.geometry("1100x640")
+        window.attributes("-topmost", bool(self.topmost_var.get()))
+        self.stats_window = window
+
+        filter_row = ttk.Frame(window, padding=(8, 8, 8, 0))
+        filter_row.pack(fill="x")
+        ttk.Label(filter_row, text="Source").pack(side="left")
+        self.stats_source_var = tk.StringVar(value="All")
+        source_combo = ttk.Combobox(
+            filter_row, textvariable=self.stats_source_var,
+            values=("All", SOURCE_TIKTOK, SOURCE_BUZZCAST), state="readonly", width=16,
+        )
+        source_combo.pack(side="left", padx=(6, 16))
+        source_combo.bind("<<ComboboxSelected>>", lambda _e: self.refresh_stats_window())
+        ttk.Label(filter_row, text="Bracket").pack(side="left")
+        self.stats_bracket_var = tk.StringVar(value="Absolute")
+        bracket_combo = ttk.Combobox(
+            filter_row, textvariable=self.stats_bracket_var,
+            values=STATS_BRACKETS, state="readonly", width=12,
+        )
+        bracket_combo.pack(side="left", padx=(6, 0))
+        bracket_combo.bind("<<ComboboxSelected>>", lambda _e: self.refresh_stats_window())
+        ttk.Button(filter_row, text="Refresh", command=self.refresh_stats_window).pack(side="right")
+
+        table_frame = ttk.Frame(window, padding=(8, 0))
+        table_frame.pack(fill="both", expand=True)
+        self.stats_tree = ttk.Treeview(
+            table_frame,
+            columns=[c[0] for c in self.STATS_COLUMNS],
+            show="headings", selectmode="browse",
+        )
+        for key, heading, width, numeric in self.STATS_COLUMNS:
+            self.stats_tree.heading(key, text=heading, command=lambda k=key: self._stats_sort(k))
+            self.stats_tree.column(key, width=width, minwidth=40,
+                                   anchor="e" if numeric else "w", stretch=key in ("identity",))
+        self.stats_tree.tag_configure("top", foreground="#ff718a")
+        self.stats_tree.tag_configure("high", foreground="#ffc857")
+        self.stats_tree.tag_configure("hit", foreground="#53c8ff")
+        self.stats_tree.pack(side="left", fill="both", expand=True)
+        scrollbar = ttk.Scrollbar(table_frame, orient="vertical", command=self.stats_tree.yview)
+        self.stats_tree.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+
+        self.stats_summary_label = ttk.Label(window, wraplength=1080, padding=(8, 0))
+        self.stats_summary_label.pack(fill="x")
+        self.refresh_stats_window()
+
+    STATS_NUMERIC_KEYS = frozenset(
+        {"rank", "peak", "age_at_peak", "duration", "max_interval", "peak_vpm", "trend_vpm", "accel", "obs_count"}
+    )
+
+    def _stats_sort(self, key):
+        if self.stats_sort_key == key:
+            self.stats_sort_reverse = not self.stats_sort_reverse
+        else:
+            self.stats_sort_key = key
+            self.stats_sort_reverse = key in self.STATS_NUMERIC_KEYS
+        self.refresh_stats_window()
+
+    def _stats_value(self, row, key):
+        value = row.get(key)
+        if key in ("age_at_peak", "duration", "max_interval"):
+            return "—" if value is None else f"{value / 60:.1f}m"
+        if key in ("peak_vpm", "trend_vpm", "accel"):
+            return "—" if value is None else f"{value:+,.0f}"
+        if key == "peak":
+            return "—" if value is None else f"{value:,}"
+        if key == "milestones":
+            return ",".join(str(m) for m in (value or [])) or "—"
+        if key == "obs_count":
+            return "—" if value is None else str(value)
+        if key == "rank":
+            return str(value)
+        return value or "—"
+
+    def refresh_stats_window(self):
+        if self.stats_tree is None:
+            return
+        try:
+            source = None if self.stats_source_var.get() == "All" else self.stats_source_var.get()
+            bracket = self.stats_bracket_var.get()
+            stats = self.history.leaderboard_stats(source=source, bracket=bracket)
+        except sqlite3.Error as error:
+            self.stats_summary_label.configure(text=f"Could not read stats: {error}")
+            return
+        key = self.stats_sort_key
+        reverse = self.stats_sort_reverse
+        if key in self.STATS_NUMERIC_KEYS:
+            stats.sort(key=lambda row: (row.get(key) is None, row.get(key) if row.get(key) is not None else 0),
+                       reverse=reverse)
+        else:
+            stats.sort(key=lambda row: (row.get(key) is None, str(row.get(key) or "")), reverse=reverse)
+        # re-rank after sorting
+        for index, row in enumerate(stats, start=1):
+            row["rank"] = index
+        selected = self.stats_tree.selection()
+        scroll_position = self.stats_tree.yview()[0]
+        self.stats_tree.delete(*self.stats_tree.get_children())
+        self.stats_records = {}
+        for row in stats:
+            iid = str(row["session_id"])
+            band = "top" if (row["peak"] or 0) >= 1000 else "high" if (row["peak"] or 0) >= 500 else "hit" if (row["peak"] or 0) >= 100 else None
+            tags = (band,) if band else ()
+            values = tuple(self._stats_value(row, c[0]) for c in self.STATS_COLUMNS)
+            self.stats_tree.insert("", "end", iid=iid, values=values, tags=tags)
+            self.stats_records[iid] = row
+        kept = [item for item in selected if item in self.stats_records]
+        if kept:
+            self.stats_tree.selection_set(kept)
+        self.stats_tree.yview_moveto(scroll_position)
+        peak_values = [row["peak"] for row in stats if row["peak"] is not None]
+        summary = f"{len(stats)} sessions · bracket {bracket}"
+        if peak_values:
+            summary += f" · top peak {max(peak_values):,} · median peak {int(statistics.median(peak_values)):,}"
+        self.stats_summary_label.configure(text=summary)
+
+    def schedule_auto_refresh(self, force_seconds=None):
         if self.auto_refresh_after is not None:
             self.root.after_cancel(self.auto_refresh_after)
             self.auto_refresh_after = None
         if not self.auto_refresh_var.get() or self.closed:
             return
-        try:
-            seconds = int(self.refresh_seconds_var.get())
-        except ValueError:
-            seconds = DEFAULT_REFRESH_SECONDS
-        seconds = min(86400, max(MIN_REFRESH_SECONDS, seconds))
-        self.refresh_seconds_var.set(str(seconds))
+        if force_seconds is not None:
+            # Transient retry delay (e.g. failure backoff). Does not touch
+            # the user's refresh input; it only delays the next attempt.
+            seconds = max(0, int(force_seconds))
+        else:
+            seconds = self.refresh_seconds()
+            self.refresh_seconds_var.set(str(seconds))
+        # 0 = minimum-latency: re-arm for the next event-loop tick so the
+        # next pull starts as soon as the current one completes.
         self.auto_refresh_after = self.root.after(seconds * 1000, self.pull_now)
 
     def close(self):
