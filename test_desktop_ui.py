@@ -696,5 +696,32 @@ class EarlyRocketTests(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class DiagnosticsTests(unittest.TestCase):
+    """Console diagnostics print only when the toggle is on."""
+
+    def test_diag_silent_when_disabled(self):
+        monitor = DesktopMonitor.__new__(DesktopMonitor)
+        monitor._diag_enabled = False
+        import io
+        import contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            monitor._diag("test", foo="bar")
+        self.assertEqual(buf.getvalue(), "")
+
+    def test_diag_prints_when_enabled(self):
+        monitor = DesktopMonitor.__new__(DesktopMonitor)
+        monitor._diag_enabled = True
+        import io
+        import contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            monitor._diag("pull done", elapsed_s="1.23", streams=42)
+        out = buf.getvalue()
+        self.assertIn("[DIAG] pull done", out)
+        self.assertIn("elapsed_s=1.23", out)
+        self.assertIn("streams=42", out)
+
+
 if __name__ == "__main__":
     unittest.main()

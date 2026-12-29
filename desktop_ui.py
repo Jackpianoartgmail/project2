@@ -1456,6 +1456,14 @@ class DesktopMonitor:
         # When on, Early Rocket alert streams are shown in the Rising UI
         # (even if hidden by the Gold+ filter) and coloured green.
         self.early_rocket_var = tk.BooleanVar(value=True)
+        # When on, console diagnostics print a per-pull timing
+        # breakdown (backend pull, history/derive, render) so we can
+        # see what is slow and experiment with speedups.
+        self.diagnostic_var = tk.BooleanVar(value=False)
+        # Plain bool mirror of diagnostic_var, safe to read from the
+        # pull worker thread (Tk vars must only be touched on the
+        # main thread). Set in pull_now before the thread starts.
+        self._diag_enabled = False
         self.view_var = tk.StringVar(value=VIEW_HOT)
         self.rows = {}
         self.last_success_at = None
@@ -1608,6 +1616,12 @@ class DesktopMonitor:
         ).grid(row=0, column=7, padx=(14, 0), sticky="w")
         ttk.Checkbutton(
             controls,
+            text="Diagnostics",
+            variable=self.diagnostic_var,
+            command=lambda: None,
+        ).grid(row=1, column=7, padx=(14, 0), sticky="w", pady=(7, 0))
+        ttk.Checkbutton(
+            controls,
             text="Auto",
             variable=self.auto_refresh_var,
             command=self.schedule_auto_refresh,
@@ -1741,10 +1755,25 @@ class DesktopMonitor:
     def set_topmost(self):
         self.root.attributes("-topmost", bool(self.topmost_var.get()))
 
+    def _diag(self, label, **fields):
+        """Print a console readout for diagnostics. Does nothing unless
+        the diagnostics checkbox is on. Safe to call from any thread.
+        """
+        if not getattr(self, "_diag_enabled", False):
+            return
+        parts = [f"[DIAG] {label}"]
+        for key, value in fields.items():
+            parts.append(f"{key}={value}")
+        print(" | ".join(parts), flush=True)
+
     def pull_now(self):
         if self.backend is None or self.pull_in_progress:
             return
         source = self.source_var.get()
+        # Mirror the diagnostics checkbox into a plain bool so the
+        # pull worker thread can read it safely (Tk vars are main-thread
+        # only).
+        self._diag_enabled = bool(self.diagnostic_var.get())
         self.pull_in_progress = True
         self.pull_button.configure(state="disabled")
         self.source_combo.configure(state="disabled")
@@ -1755,11 +1784,20 @@ class DesktopMonitor:
         started = time.time()
         data, failure, report = None, None, None
         max_pages = self.max_pages()
+        self._diag("pull start", source=source, max_pages=max_pages)
+        pull_start = time.time()
         try:
             data = self.backend.pull(source, max_pages=max_pages)
         except Exception as error:
             failure = str(error)
+        pull_elapsed = time.time() - pull_start
+        stream_count = len(data.get("streams") or []) if data else 0
+        if failure:
+            self._diag("backend pull FAILED", elapsed_s=f"{pull_elapsed:.2f}", error=failure[:120])
+        else:
+            self._diag("backend pull done", elapsed_s=f"{pull_elapsed:.2f}", streams=stream_count)
         if self.history:
+            derive_start = time.time()
             try:
                 if failure is None:
                     report = self.history.record_success(source, data, started, blacklist=self.blacklist_var.get(), max_pages=max_pages)
@@ -1768,6 +1806,12 @@ class DesktopMonitor:
                 self.history_error = None
             except Exception as error:
                 self.history_error = str(error)
+            derive_elapsed = time.time() - derive_start
+            rows = len(report["rows"]) if report else 0
+            alerts = len(report["alerts"]) if report else 0
+            self._diag("history+derive done", elapsed_s=f"{derive_elapsed:.2f}", rows=rows, alerts=alerts)
+        total_elapsed = time.time() - started
+        self._diag("worker complete", total_s=f"{total_elapsed:.2f}")
         try:
             self.root.after(0, self.apply_pull_result, data, failure, source, report)
         except (tk.TclError, RuntimeError):
@@ -1800,9 +1844,12 @@ class DesktopMonitor:
         else:
             self.calibration_label.configure(text="History unavailable; fixed-threshold alerts only (provisional).")
             self.deliver_fallback_hits(source)
+        render_start = time.time()
         self.render_streams()
         self.check_priority_online(source)
         self.check_cyan_hits(source)
+        render_elapsed = time.time() - render_start
+        self._diag("render done", elapsed_s=f"{render_elapsed:.2f}", shown=len(self.visible_rooms), active=len(self.streams))
         if self.history_window is not None and self.history_window.winfo_exists():
             self.refresh_alert_history()
         pulled_at = data.get("pulled_at")
