@@ -75,10 +75,12 @@ RARITY_CYAN = "#2fd4e0"
 # An Early Rocket is an alert type: a young stream (age <= 10 min) that
 # hits viewer thresholds with rare signals. These are pulled into the
 # main Rising UI. They KEEP their rarity band colour (gold/cyan/coral/
-# violet/blue/grey) and get a light-green background tint so they stay
-# identifiable without overriding the rarity colour coding.
+# violet/blue/grey) and get a green background tint so they stay
+# identifiable without overriding the rarity colour coding. The tint is a
+# dark, saturated green: a light green would read as white against the dark
+# Treeview base (#191a21) and wash out every row.
 EARLY_ROCKET_GREEN = "#5fe37a"
-EARLY_ROCKET_BG = "#e8f7ec"
+EARLY_ROCKET_BG = "#1e3a28"
 # Maps each rarity colour to the Treeview tag name that carries it.
 # rarity_band() returns a colour; the tag applied to a row must be the
 # tag NAME registered via tag_configure, not the colour string itself.

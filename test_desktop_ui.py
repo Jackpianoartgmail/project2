@@ -670,10 +670,12 @@ class EarlyRocketTests(unittest.TestCase):
         tags = rising_tags(None, True)
         self.assertEqual(tags, ("rarity_muted", "rarity_early_rocket"))
 
-    def test_early_rocket_bg_is_light_green_tint(self):
-        # The Early Rocket signal is a background tint (light green),
-        # not a foreground override, so rarity text colour stays visible.
-        self.assertEqual(EARLY_ROCKET_BG, "#e8f7ec")
+    def test_early_rocket_bg_is_green_tint(self):
+        # The Early Rocket signal is a background tint (green), not a
+        # foreground override, so rarity text colour stays visible. The
+        # tint must be a dark, saturated green - a light green would read
+        # as white against the dark Treeview base and wash out every row.
+        self.assertEqual(EARLY_ROCKET_BG, "#1e3a28")
         self.assertTrue(EARLY_ROCKET_BG.startswith("#"))
 
 
