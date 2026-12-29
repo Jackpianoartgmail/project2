@@ -1489,6 +1489,10 @@ class DesktopMonitor:
         self.pull_in_progress = False
         self.auto_refresh_after = None
         self.streams = []
+        # Identifiers fetched in the most recent successful pull for the
+        # current source. render_streams only shows streams in this set:
+        # a stream not fetched is not live anymore, so it is dropped.
+        self._fetched_ids = set()
         self.visible_rooms = {}
         self.hit_notified = set()
         # Keys already triggered the hit.mp3 sound for the cyan
@@ -1568,7 +1572,10 @@ class DesktopMonitor:
         # dropdown re-renders instantly from the last pull of that
         # source while both sources keep pulling in parallel.
         self._source_state = {
-            source: {"streams": [], "rows": {}, "last_success_at": None, "error": None}
+            source: {
+                "streams": [], "rows": {}, "last_success_at": None, "error": None,
+                "fetched_ids": set(),
+            }
             for source in (SOURCE_BUZZCAST, SOURCE_TIKTOK)
         }
         # Number of pull workers still in flight. Both sources are
@@ -1933,6 +1940,16 @@ class DesktopMonitor:
             state["error"] = None
             state["streams"] = data.get("streams") or []
             state["streams"].sort(key=lambda stream: room_viewers(stream_room(stream, source)), reverse=True)
+            # Record which streams were actually fetched this pull. A
+            # stream absent from this set is not live anymore and is
+            # dropped from the hot list. On a failed pull this set is
+            # left untouched, so a transient failure retains the last
+            # good list instead of blanking it.
+            state["fetched_ids"] = set()
+            for _stream in state["streams"]:
+                _ident = room_identifier(stream_room(_stream, source), _stream)
+                if _ident:
+                    state["fetched_ids"].add(_ident)
             state["rows"] = report["rows"] if report else {}
             state["last_success_at"] = time.time()
         # Only the currently-displayed source drives the tree render and
@@ -1942,6 +1959,7 @@ class DesktopMonitor:
             self.last_success_at = state["last_success_at"]
             self.streams = state["streams"]
             self.rows = state["rows"]
+            self._fetched_ids = state["fetched_ids"]
             self._update_down_strikes()
             if report:
                 self.sessions_collected = report.get("sessions_collected", 0)
@@ -2092,6 +2110,11 @@ class DesktopMonitor:
                 continue
             identifier = room_identifier(room, stream)
             if not identifier:
+                continue
+            # Only show streams that were actually fetched in the most
+            # recent successful pull. A stream not fetched is not live
+            # anymore, so it is dropped from the hot list.
+            if identifier not in self._fetched_ids:
                 continue
             row = self.rows.get(identifier)
             features = row["features"] if row else {}
@@ -2643,6 +2666,7 @@ class DesktopMonitor:
         self.streams = state.get("streams") or []
         self.rows = state.get("rows") or {}
         self.last_success_at = state.get("last_success_at")
+        self._fetched_ids = state.get("fetched_ids") or set()
         if self.current_source in self.history_errors:
             self.history_error = self.history_errors[self.current_source]
         self._update_down_strikes()

@@ -714,6 +714,83 @@ class EarlyRocketTests(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class FetchedStreamGateTests(unittest.TestCase):
+    """Only streams fetched in the most recent successful pull stay hot.
+
+    A stream that did not come back in the latest pull is not live
+    anymore, so it is dropped from the hot list. A failed pull leaves
+    the last good fetched set intact so a transient error does not
+    blank the list.
+    """
+
+    def _make_monitor(self):
+        # Build a monitor without the full Tk app, stubbing every
+        # method apply_pull_result touches on the success path.
+        monitor = DesktopMonitor.__new__(DesktopMonitor)
+        monitor.closed = False
+        monitor.source_var = tk.StringVar(value=SOURCE_BUZZCAST)
+        monitor.current_source = SOURCE_BUZZCAST
+        monitor._source_state = {
+            SOURCE_BUZZCAST: {
+                "streams": [], "rows": {}, "last_success_at": None,
+                "error": None, "fetched_ids": set(),
+            }
+        }
+        monitor._fetched_ids = set()
+        monitor.streams = []
+        monitor.rows = {}
+        monitor.sessions_collected = 0
+        monitor.histories = {SOURCE_BUZZCAST: None}
+        monitor.history_errors = {}
+        monitor._pending_pulls = 1
+        monitor.pull_in_progress = True
+        monitor.history_window = None
+        monitor.visible_rooms = {}
+        def _widget(**kw):
+            return types.SimpleNamespace(configure=lambda **k: None, cget=lambda *a, **k: "")
+        monitor.status_label = _widget()
+        monitor.pull_button = _widget()
+        monitor.source_combo = _widget()
+        for name in (
+            "_update_down_strikes", "deliver_alerts", "deliver_fallback_hits",
+            "render_streams", "check_priority_online", "check_cyan_hits",
+            "refresh_alert_history", "update_stats_line", "_diag",
+            "schedule_auto_refresh",
+        ):
+            setattr(monitor, name, lambda *a, **k: None)
+        return monitor
+
+    def test_success_pull_records_only_fetched_streams(self):
+        # On a successful pull, _fetched_ids is built from exactly the
+        # streams in the pull. A stream that was not fetched is absent
+        # and will be dropped from the hot list by render_streams.
+        monitor = self._make_monitor()
+        data = {
+            "streams": [
+                {"room_id": "room-1", "viewer_count": 100},
+                {"room_id": "room-2", "viewer_count": 50},
+            ],
+            "pulled_at": None,
+        }
+        report = {"rows": {}, "alerts": [], "sessions_collected": 0}
+        monitor.apply_pull_result(data, error=None, source=SOURCE_BUZZCAST, report=report)
+        self.assertEqual(monitor._fetched_ids, {"room-1", "room-2"})
+        # A stream that did not come back is not in the fetched set.
+        self.assertNotIn("room-dead", monitor._fetched_ids)
+
+    def test_failed_pull_keeps_last_good_fetched_ids(self):
+        # On a failed pull, fetched_ids is left untouched so the last
+        # good list is retained until the next successful pull.
+        monitor = self._make_monitor()
+        last_good = {"room-1", "room-2"}
+        monitor._fetched_ids = set(last_good)
+        monitor._source_state[SOURCE_BUZZCAST]["fetched_ids"] = set(last_good)
+        monitor.apply_pull_result(
+            {"streams": []}, error="boom", source=SOURCE_BUZZCAST
+        )
+        self.assertEqual(monitor._fetched_ids, last_good)
+
+
 class DiagnosticsTests(unittest.TestCase):
     """Console diagnostics print only when the toggle is on."""
 
