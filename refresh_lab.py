@@ -8,16 +8,25 @@ timing breakdown for each pull, plus a summary at the end. This lets us
 test how the refresh functions and run fast experiments to find speedups
 (try different --max-pages, --iterations, --blacklist, --fresh-db, etc).
 
+The lab reports the two derive speedups so you can A/B test them:
+- Covering index (features_window_cover): reported at startup.
+- Persistent _window_rows cache: report cache hits/misses per pull and
+  in the summary. Use --no-cache to disable it and compare derive speed
+  with vs without the cache.
+
 Run:
     python refresh_lab.py --iterations 5 --max-pages 10
     python refresh_lab.py --iterations 10 --max-pages 5 --fresh-db
     python refresh_lab.py --source "TikTok" --max-pages 3
     python refresh_lab.py --db C:\\path\\to\\history.sqlite3 --clear
+    python refresh_lab.py --use-main-db --iterations 3   # measure real DB
+    python refresh_lab.py --use-main-db --no-cache --iterations 3  # A/B
 
 No Tkinter window is opened - this is a pure console harness.
 """
 import argparse
 import os
+import sqlite3
 import statistics
 import sys
 import tempfile
@@ -95,6 +104,12 @@ def parse_args(argv=None):
         help="Skip the title blacklist filter.",
     )
     parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Disable the persistent _window_rows cache (forces a DB scan "
+        "every pull). Use for A/B timing against the cached default.",
+    )
+    parser.add_argument(
         "--base-url",
         default=None,
         help="Use an existing backend at this URL instead of building/starting "
@@ -124,15 +139,43 @@ def resolve_db_path(args):
     return path
 
 
+def report_index(db_path):
+    """Report which features indexes exist (covering index check)."""
+    try:
+        conn = sqlite3.connect(str(db_path))
+        indexes = [
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'features%'"
+            )
+        ]
+        conn.close()
+    except sqlite3.Error as error:
+        print(f"[LAB] could not read indexes: {error}", file=sys.stderr)
+        return
+    cover = "features_window_cover" in indexes
+    print(f"[LAB] features indexes: {indexes}")
+    if cover:
+        print("[LAB] covering index (features_window_cover): present")
+    else:
+        print("[LAB] covering index (features_window_cover): MISSING - run once "
+              "to apply the SCHEMA_V4 migration")
+
+
 def run_pull(backend, history, source, max_pages, blacklist, index):
     """Run one full pull + derive cycle and return a timing record.
 
-    Returns a dict with per-stage timings and counts. Mirrors the
-    _pull_worker flow in desktop_ui but without the UI render stage.
+    Returns a dict with per-stage timings, counts, and cache stats.
+    Mirrors the _pull_worker flow in desktop_ui but without the UI
+    render stage.
     """
     record = {"iter": index}
     started = time.time()
     record["started"] = started
+
+    # Snapshot cache counters before the pull so we can report deltas.
+    hits_before = history._window_cache_hits
+    misses_before = history._window_cache_misses
 
     # Stage 1: backend pull (HTTP request to the Go server).
     pull_start = time.time()
@@ -161,6 +204,11 @@ def run_pull(backend, history, source, max_pages, blacklist, index):
     record["rows"] = len(report["rows"]) if report else 0
     record["alerts"] = len(report["alerts"]) if report else 0
 
+    # Cache stats for this pull (deltas since the snapshot).
+    record["cache_hits"] = history._window_cache_hits - hits_before
+    record["cache_misses"] = history._window_cache_misses - misses_before
+    record["cache_entries"] = len(history._window_cache)
+
     record["total_s"] = time.time() - started
     return record
 
@@ -178,12 +226,13 @@ def print_record(record):
         f"derive={record['derive_s']:.2f}s "
         f"total={record['total_s']:.2f}s "
         f"streams={record['streams']} rows={record['rows']} "
-        f"alerts={record['alerts']}",
+        f"alerts={record['alerts']} "
+        f"cache={record['cache_hits']}hit/{record['cache_misses']}miss",
         flush=True,
     )
 
 
-def print_summary(records, source, max_pages, blacklist):
+def print_summary(records, source, max_pages, blacklist, cache_on):
     successes = [r for r in records if "failure" not in r]
     failures = [r for r in records if "failure" in r]
     if not successes:
@@ -200,7 +249,8 @@ def print_summary(records, source, max_pages, blacklist):
     print("\n[SUMMARY] " + "-" * 56)
     print(
         f"source={source} max_pages={max_pages} "
-        f"blacklist={'on' if blacklist else 'off'}"
+        f"blacklist={'on' if blacklist else 'off'} "
+        f"cache={'on' if cache_on else 'off'}"
     )
     print(f"runs: {len(successes)} ok / {len(failures)} failed")
     print(f"backend pull : {stat('pull_s')}")
@@ -213,6 +263,12 @@ def print_summary(records, source, max_pages, blacklist):
         f"last pull    : streams={last_streams} rows={last_rows} "
         f"alerts={last_alerts}"
     )
+    total_hits = sum(r.get("cache_hits", 0) for r in successes)
+    total_misses = sum(r.get("cache_misses", 0) for r in successes)
+    print(
+        f"window cache : {total_hits} hits / {total_misses} misses "
+        f"(entries={successes[-1].get('cache_entries', 0)})"
+    )
     print("-" * 63)
 
 
@@ -224,7 +280,6 @@ def main(argv=None):
 
     db_path = resolve_db_path(args)
     print(f"[LAB] db = {db_path}", flush=True)
-
     # Backend: either an existing URL or build+start the local Go server.
     backend = BackendClient(Path(__file__).resolve().parent)
     if args.base_url:
@@ -238,9 +293,13 @@ def main(argv=None):
     print(f"[LAB] backend = {backend.base_url}", flush=True)
 
     history = HistoryStore(db_path)
+    # Report indexes AFTER construction - HistoryStore._migrate runs
+    # the SCHEMA_V4 migration (covering index) on first connect.
+    report_index(db_path)
+    history.use_window_cache = not args.no_cache
     print(
         f"[LAB] running {args.iterations} pull(s), source={args.source}, "
-        f"max_pages={args.max_pages}",
+        f"max_pages={args.max_pages}, cache={'on' if history.use_window_cache else 'off'}",
         flush=True,
     )
 
@@ -262,7 +321,8 @@ def main(argv=None):
     finally:
         backend.close()
 
-    print_summary(records, args.source, args.max_pages, args.blacklist)
+    print_summary(records, args.source, args.max_pages, args.blacklist,
+                  history.use_window_cache)
     # Keep a temp DB around only if it was created for this run; the user
     # may want to inspect it. Mention it so it is not lost silently.
     if db_path.name.startswith("refresh_lab_"):

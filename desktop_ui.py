@@ -634,6 +634,13 @@ class HistoryStore:
         # until WINDOW_CACHE_TTL_SECONDS elapses, which avoids re-scanning
         # the features table for every stream on every pull.
         self._window_cache = {}
+        # When False, _window_rows never reads or writes the cache and
+        # rebuilds every window from the DB. Used by refresh_lab.py for
+        # A/B timing experiments (compare derive speed with vs without
+        # the persistent cache).
+        self.use_window_cache = True
+        self._window_cache_hits = 0
+        self._window_cache_misses = 0
         self._migrate()
     @contextmanager
     def _connect(self):
@@ -852,9 +859,12 @@ class HistoryStore:
         # source is part of the key: BuzzCast and TikTok rows must not
         # collide in the shared persistent cache.
         key = (source, bucket, factor)
-        cached = self._window_cache.get(key)
-        if cached is not None and (now - cached[3]) < WINDOW_CACHE_TTL_SECONDS:
-            return cached[0], cached[1], cached[2]
+        if self.use_window_cache:
+            cached = self._window_cache.get(key)
+            if cached is not None and (now - cached[3]) < WINDOW_CACHE_TTL_SECONDS:
+                self._window_cache_hits += 1
+                return cached[0], cached[1], cached[2]
+        self._window_cache_misses += 1
         center = bucket * 30 + 15
         half = age_half_width(center) * factor
         low, high = max(0, center - half), center + half
@@ -863,7 +873,8 @@ class HistoryStore:
             "WHERE source=? AND age BETWEEN ? AND ? AND observed_at<? AND observed_at>=?",
             (source, low, high, now, now - BASELINE_DAYS * 86400),
         ).fetchall()
-        self._window_cache[key] = (rows, low, high, now)
+        if self.use_window_cache:
+            self._window_cache[key] = (rows, low, high, now)
         return rows, low, high
     def _compare(self, db, feature, signal, followers=None):
         value, age = feature[signal], feature["age"]
