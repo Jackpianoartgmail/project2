@@ -133,11 +133,27 @@ class DesktopUITests(unittest.TestCase):
         self.assertEqual(arguments[1], "--new-tab")
         self.assertEqual(arguments[2], "https://s.buzzcast.info/m/d/NfvR/2TPWh")
 
-    def test_rejects_untrusted_stream_url(self):
+    def test_rejects_missing_stream_url(self):
+        # The host allowlist was removed: any non-empty HTTPS URL now
+        # opens, so only a genuinely missing/empty link is refused.
         with patch("desktop_ui.visible_chrome_executable") as visible_chrome:
-            with self.assertRaisesRegex(ValueError, "trusted HTTPS"):
-                open_url_in_existing_chrome("https://example.com/room")
+            with self.assertRaisesRegex(ValueError, "no link to open"):
+                open_url_in_existing_chrome("")
+            with self.assertRaisesRegex(ValueError, "no link to open"):
+                open_url_in_existing_chrome(None)
         visible_chrome.assert_not_called()
+
+    def test_opens_any_https_url_not_on_old_allowlist(self):
+        # A valid HTTPS URL from a host NOT on the old allowlist (e.g.
+        # buzzcast.com without www) must now open instead of being
+        # refused with "no trusted HTTPS link".
+        executable = r"C:\Chrome\chrome.exe"
+        with patch("desktop_ui.visible_chrome_executable", return_value=executable), patch(
+            "desktop_ui.subprocess.Popen"
+        ) as process:
+            open_url_in_existing_chrome("https://buzzcast.com/live/room-123")
+        arguments = process.call_args.args[0]
+        self.assertEqual(arguments[2], "https://buzzcast.com/live/room-123")
 
 
 class PagesInputTests(unittest.TestCase):

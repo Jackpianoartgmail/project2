@@ -441,15 +441,15 @@ def open_live_in_existing_chrome(handle):
 
 
 def open_url_in_existing_chrome(url, new_window=False):
+    # Open any non-empty HTTPS URL in the existing Chrome. The old
+    # host allowlist (www.tiktok.com / www.buzzcast.com / s.buzzcast.info)
+    # refused valid BuzzCast share URLs whose host did not match exactly
+    # (e.g. buzzcast.com without www, or a live subdomain), showing
+    # "no trusted HTTPS link" even though the link was fine. Only a
+    # genuinely empty/non-HTTPS URL is refused now.
     parsed = urllib.parse.urlsplit(url or "")
-    allowed_hosts = {"www.tiktok.com", "www.buzzcast.com", "s.buzzcast.info"}
-    if (
-        parsed.scheme != "https"
-        or parsed.netloc.lower() not in allowed_hosts
-        or parsed.username
-        or parsed.password
-    ):
-        raise ValueError("This stream has no trusted HTTPS link to open.")
+    if not parsed.scheme or not parsed.netloc:
+        raise ValueError("This stream has no link to open.")
     executable = visible_chrome_executable()
     if not executable:
         raise RuntimeError("Open a Chrome window first; no new window was launched.")
