@@ -1779,7 +1779,9 @@ class DesktopMonitor:
             text="Friends - double-click to open, right-click to manage",
             wraplength=410,
         ).pack(fill="x", pady=(0, 4))
-        friends_columns = ("name", "source", "status", "priority", "blocked")
+        # Blocked identities never appear here, so the BLOCKED column
+        # would always be blank - drop it and keep the list clean.
+        friends_columns = ("name", "source", "status", "priority")
         self.friends_tree = ttk.Treeview(
             friends_panel, columns=friends_columns, show="headings",
             selectmode="browse", height=5,
@@ -1788,12 +1790,10 @@ class DesktopMonitor:
         self.friends_tree.heading("source", text="SOURCE")
         self.friends_tree.heading("status", text="STATUS")
         self.friends_tree.heading("priority", text="PRIORITY")
-        self.friends_tree.heading("blocked", text="BLOCKED")
         self.friends_tree.column("name", width=150, minwidth=90, anchor="w", stretch=True)
         self.friends_tree.column("source", width=110, minwidth=80, anchor="w", stretch=False)
         self.friends_tree.column("status", width=90, minwidth=70, anchor="w", stretch=False)
         self.friends_tree.column("priority", width=70, minwidth=55, anchor="center", stretch=False)
-        self.friends_tree.column("blocked", width=70, minwidth=55, anchor="center", stretch=False)
         self.friends_tree.tag_configure("online", foreground="#53c8ff")
         self.friends_tree.tag_configure("offline", foreground="#b7bac4")
         self.friends_tree.tag_configure("flash_on", background=FRIEND_FLASH_BG_ON)
@@ -2392,6 +2392,10 @@ class DesktopMonitor:
             return
         online = self.priority_online
         for record in identities:
+            # Blocked identities are hidden from the friends list entirely:
+            # a block means do not surface them, not "show them but flagged".
+            if record["blocked"]:
+                continue
             iid = record["creator_key"]
             name = record["handle"] or record["nickname"] or record["creator_key"]
             status = "online" if iid in online else "offline"
@@ -2401,7 +2405,7 @@ class DesktopMonitor:
                 tag_list.append("flash_on" if self._flash_state[iid]["on"] else "flash_off")
             self.friends_tree.insert(
                 "", "end", iid=iid,
-                values=(name, record["source"], status.upper(), "yes" if record["priority"] else "", "yes" if record["blocked"] else ""),
+                values=(name, record["source"], status.upper(), "yes" if record["priority"] else ""),
                 tags=tuple(tag_list),
             )
         kept = [item for item in selected if item in self.friend_records]
