@@ -51,6 +51,11 @@ FOLLOWUP_SECONDS = 1800
 EARLY_AGE_SECONDS = 600
 BASELINE_VERSION = 2
 BASELINE_DAYS = 30
+# How long a cached _window_rows result stays valid across pulls. The
+# window rows for a given (source, age-bucket, factor) barely change
+# between pulls a minute apart, so reusing them is safe and avoids
+# re-scanning the features table every pull.
+WINDOW_CACHE_TTL_SECONDS = 90
 MIN_SUPPORT = 20
 
 # Rarity colours for the Rising / Early Breakout RARITY column. The band is
@@ -214,7 +219,20 @@ CREATE TABLE IF NOT EXISTS identities (
 SCHEMA_V3 = """
 ALTER TABLE features ADD COLUMN delta_since_last INTEGER;
 """
-MIGRATIONS = (SCHEMA_V1, SCHEMA_V2, SCHEMA_V3)
+# SCHEMA_V4: covering index for the rarity-comparison queries in
+# _window_rows. Those queries select session_id, age, viewers,
+# followers, trend_vpm, accel filtered by source, age range, and
+# observed_at range. A covering index on exactly those columns lets
+# SQLite serve the whole query from the index (no table lookups),
+# which is the main cost as the features table grows. The old
+# features_age index (source, age, observed_at) is a prefix of this
+# new index, so it is dropped to avoid redundant write overhead.
+SCHEMA_V4 = """
+CREATE INDEX IF NOT EXISTS features_window_cover
+    ON features(source, age, observed_at, session_id, viewers, followers, trend_vpm, accel);
+DROP INDEX IF EXISTS features_age;
+"""
+MIGRATIONS = (SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4)
 
 
 def duration_text(start_time, now=None):
@@ -612,6 +630,10 @@ class HistoryStore:
     def __init__(self, path):
         self.path = str(path)
         self.seen_sources = set()
+        # Persistent _window_rows cache. Keyed by (source, age-bucket,        # factor) -> (rows, low, high, cached_at). Reused across pulls
+        # until WINDOW_CACHE_TTL_SECONDS elapses, which avoids re-scanning
+        # the features table for every stream on every pull.
+        self._window_cache = {}
         self._migrate()
     @contextmanager
     def _connect(self):
@@ -684,7 +706,7 @@ class HistoryStore:
         return self._derive(source, items, completed)
     def _derive(self, source, items, now):
         startup = source not in self.seen_sources
-        rows, alerts, cache, touched = {}, [], {}, set()
+        rows, alerts, touched = {}, [], set()
         with self._connect() as db:
             for item in items:
                 if not item["room_id"] or item["room_id"] in rows:
@@ -692,7 +714,7 @@ class HistoryStore:
                 session = self._session_for(db, source, item, now)
                 features = self._features(db, source, session, item, now)
                 self._milestones(db, session["id"], features)
-                assessment = self._assess(db, source, features, cache)
+                assessment = self._assess(db, source, features)
                 db.execute(
                     "INSERT INTO assessments VALUES (?,?,?)",
                     (item["observation_id"], BASELINE_VERSION, json.dumps(assessment)),
@@ -825,27 +847,31 @@ class HistoryStore:
                  feature["observation_id"], below["age"] if below else None, feature["age"],
                  below["observed_at"] if below else None, feature["observed_at"]),
             )
-    def _window_rows(self, db, source, age, now, factor, cache):
+    def _window_rows(self, db, source, age, now, factor):
         bucket = int(age // 30)
-        key = (bucket, factor)
-        if key not in cache:
-            center = bucket * 30 + 15
-            half = age_half_width(center) * factor
-            low, high = max(0, center - half), center + half
-            rows = db.execute(
-                "SELECT session_id, age, viewers, followers, trend_vpm, accel FROM features "
-                "WHERE source=? AND age BETWEEN ? AND ? AND observed_at<? AND observed_at>=?",
-                (source, low, high, now, now - BASELINE_DAYS * 86400),
-            ).fetchall()
-            cache[key] = (rows, low, high)
-        return cache[key]
-    def _compare(self, db, feature, signal, cache, followers=None):
+        # source is part of the key: BuzzCast and TikTok rows must not
+        # collide in the shared persistent cache.
+        key = (source, bucket, factor)
+        cached = self._window_cache.get(key)
+        if cached is not None and (now - cached[3]) < WINDOW_CACHE_TTL_SECONDS:
+            return cached[0], cached[1], cached[2]
+        center = bucket * 30 + 15
+        half = age_half_width(center) * factor
+        low, high = max(0, center - half), center + half
+        rows = db.execute(
+            "SELECT session_id, age, viewers, followers, trend_vpm, accel FROM features "
+            "WHERE source=? AND age BETWEEN ? AND ? AND observed_at<? AND observed_at>=?",
+            (source, low, high, now, now - BASELINE_DAYS * 86400),
+        ).fetchall()
+        self._window_cache[key] = (rows, low, high, now)
+        return rows, low, high
+    def _compare(self, db, feature, signal, followers=None):
         value, age = feature[signal], feature["age"]
         if value is None or age is None:
             return None
         for factor in (1, 2, 4):
             rows, low, high = self._window_rows(
-                db, feature["source"], age, feature["observed_at"], factor, cache
+                db, feature["source"], age, feature["observed_at"], factor
             )
             chosen = {}
             for row in rows:
@@ -925,14 +951,14 @@ class HistoryStore:
         if len(chosen) < LIKELIHOOD_SUPPORT:
             return None
         return {"share": sum(row["reached"] for row in chosen.values()) / len(chosen), "support": len(chosen)}
-    def _assess(self, db, source, feature, cache):
+    def _assess(self, db, source, feature):
         breakout = None
         if feature["followers"] is not None:
-            breakout = self._compare(db, feature, "viewers", cache, followers=feature["followers"])
+            breakout = self._compare(db, feature, "viewers", followers=feature["followers"])
         return {
-            "level": self._compare(db, feature, "viewers", cache),
-            "velocity": self._compare(db, feature, "trend_vpm", cache),
-            "acceleration": self._compare(db, feature, "accel", cache),
+            "level": self._compare(db, feature, "viewers"),
+            "velocity": self._compare(db, feature, "trend_vpm"),
+            "acceleration": self._compare(db, feature, "accel"),
             "milestone": self._milestone_rarity(db, feature),
             "follower_context": breakout,
             "likelihood": self._likelihood(db, feature),

@@ -491,7 +491,7 @@ class RarityDbTests(unittest.TestCase):
         for i in range(20):
             self._add_feature(1000 + i, self.base - 60, 300.0, 100)
         target = self._target(0, 9999)
-        result = self.store._compare(self.db, target, "viewers", {})
+        result = self.store._compare(self.db, target, "viewers")
         self.assertEqual(result["support"], 20)
         self.assertEqual(result["exceeding"], 0)
         self.assertIsNotNone(result["percentile"])
@@ -503,7 +503,7 @@ class RarityDbTests(unittest.TestCase):
         for i in range(10, 20):
             self._add_feature(1000 + i, self.base - 60, 300.0, 50)
         target = self._target(0, 100)
-        result = self.store._compare(self.db, target, "viewers", {})
+        result = self.store._compare(self.db, target, "viewers")
         self.assertEqual(result["support"], 20)
         self.assertEqual(result["exceeding"], 10)
 
@@ -511,7 +511,7 @@ class RarityDbTests(unittest.TestCase):
         for i in range(20):
             self._add_feature(1000 + i, self.base - 60, 300.0, 100)
         target = self._target(0, 100)
-        result = self.store._compare(self.db, target, "viewers", {})
+        result = self.store._compare(self.db, target, "viewers")
         self.assertEqual(result["support"], 20)
         self.assertEqual(result["exceeding"], 20)
 
@@ -520,7 +520,7 @@ class RarityDbTests(unittest.TestCase):
         for i in range(5):
             self._add_feature(1000 + i, self.base - 60, 300.0, 100)
         target = self._target(0, 200)
-        result = self.store._compare(self.db, target, "viewers", {})
+        result = self.store._compare(self.db, target, "viewers")
         self.assertEqual(result["support"], 5)
         self.assertEqual(result["exceeding"], 0)
         self.assertIsNone(result["percentile"])
