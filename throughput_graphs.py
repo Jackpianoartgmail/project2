@@ -1,16 +1,17 @@
-"""Throughput graphs: streamers, viewers, and coral+ streamer size per hour.
+"""Throughput graphs: streamers, viewers, and every rare anomaly datapoint.
 
 One self-contained script. Run it from the project folder:
 
     python throughput_graphs.py
 
 It connects to the live history database (the same one desktop_ui.py
-uses), runs both throughput queries, and displays two graphs using
+uses), runs its queries, and displays three graphs using
 matplotlib:
 
     GRAPH 1 - Streamers observed per hour (distinct streamers)
     GRAPH 2 - Average viewers per hour (mean viewer count)
-    GRAPH 3 - Coral+ streamers' viewer sizes per hour (first consecutive hit)
+    GRAPH 3 - Every rare anomaly datapoint, labelled in the UI's "1 in N"
+              rarity format (filter: rarity score >= 1.0, i.e. 1 in 10 or rarer)
 
 Requirements:
     pip install matplotlib
@@ -24,6 +25,18 @@ import sys
 from pathlib import Path
 
 import datetime as dt
+
+# Reuse the UI script's rarity logic verbatim, so the graph's "1 in N" labels
+# and its rare/anomaly filter can never drift from what desktop_ui.py shows.
+# (desktop_ui imports tkinter, which is present wherever the monitor runs.)
+from desktop_ui import rarity_score, rarity_text, rarity_band
+
+# "Rare" threshold, taken straight from desktop_ui.rising_row_included():
+# a row is rarity-rare when rarity_score is not None and >= 1.0.
+RARE_SCORE_MIN = 1.0
+
+# Signal order used by desktop_ui.best_rarity() (tie-break order).
+SIGNAL_ORDER = ("level", "velocity", "acceleration", "milestone")
 
 try:
     import matplotlib
@@ -107,69 +120,100 @@ def fetch_hourly(conn):
     return hours_dt, streamers, avg_viewers, obs_counts
 
 
-def fetch_coral_plus_hourly(conn):
-    """Return hourly viewer sizes for each streamer's first coral+ run hit.
+def fetch_rare_anomalies(conn):
+    """Return EVERY individual anomaly datapoint that fulfils the rare
+    criteria, each labelled in the UI's "1 in N" rarity format.
 
-    Consecutive means consecutive pulls in which the streamer qualifies. A
-    later drop below coral+ breaks the run; a subsequent rise qualifies again.
-    This is only a graph query and does not block or alter the monitor UI.
+    This replaces the previous coral+ query. That change averaged viewers into
+    a single hourly point per streamer and filtered to "coral+" (odds >= 500/
+    1000) - neither was asked for. Here we return ONE ROW PER OBSERVATION,
+    every single datapoint, and we lean on desktop_ui.py for the rarity maths
+    so the graph cannot drift from the UI:
+
+      * the "1 in N" label  -> desktop_ui.rarity_text()
+      * the colour          -> desktop_ui.rarity_band()
+      * the "rare" filter   -> desktop_ui.rarity_score() >= RARE_SCORE_MIN,
+        the same threshold desktop_ui.rising_row_included() uses for a
+        rarity-rare row.
+
+    For each observation we keep only its single rarest signal - the same pick
+    desktop_ui.best_rarity() makes.
+
+    Returns a list of dicts:
+        observed_at (datetime), viewers, source, room_id, signal,
+        support, exceeding, score, odds_text, band_color
     """
     rows = conn.execute(
         """
-        WITH ordered_pulls AS (
-            SELECT id, source,
-                   ROW_NUMBER() OVER (PARTITION BY source ORDER BY completed_at, id) AS pull_seq
-            FROM pulls
-            WHERE status = 'success'
-        ),
-        qualifying AS (
-            SELECT o.id, o.source, o.room_id, o.observed_at, o.viewers,
-                   p.pull_seq,
-                   CASE WHEN EXISTS (
-                       SELECT 1
-                       FROM json_each(a.result_json) AS signal
-                       WHERE signal.key IN ('level', 'velocity', 'acceleration', 'milestone')
-                         AND COALESCE(json_extract(signal.value, '$.support'), 0) >= 20
-                         AND COALESCE(json_extract(signal.value, '$.exceeding'), 0) >= 0
-                         AND ((json_extract(signal.value, '$.support') + 1.0) /
-                              (json_extract(signal.value, '$.exceeding') + 1.0)) >=
-                             CASE WHEN signal.key = 'level' THEN 500 ELSE 1000 END
-                         AND COALESCE(f.trend_vpm, 0) > 0
-                   ) THEN 1 ELSE 0 END AS is_coral_plus
-            FROM observations o
-            JOIN ordered_pulls p ON p.id = o.pull_id
-            JOIN assessments a ON a.observation_id = o.id
-            JOIN features f ON f.observation_id = o.id
-            WHERE o.observed_at IS NOT NULL
-              AND o.viewers IS NOT NULL
-              AND o.room_id IS NOT NULL
-        ),
-        flagged AS (
-            SELECT q.*,
-                   LAG(is_coral_plus) OVER (
-                       PARTITION BY source, room_id ORDER BY pull_seq, observed_at, id
-                   ) AS previous_is_coral_plus
-            FROM qualifying q
-        ),
-        first_hits AS (
-            SELECT id, observed_at, viewers
-            FROM flagged
-            WHERE is_coral_plus = 1
-              AND (previous_is_coral_plus IS NULL OR previous_is_coral_plus = 0)
-        )
-        SELECT strftime('%Y-%m-%d %H:00:00', observed_at, 'unixepoch') AS hour,
-               AVG(viewers) AS avg_viewers,
-               COUNT(*) AS streamers
-        FROM first_hits
-        GROUP BY hour
-        ORDER BY hour
+        SELECT o.id AS observation_id, o.observed_at, o.viewers,
+               o.source, o.room_id,
+               signal.key AS signal_key,
+               CAST(COALESCE(json_extract(signal.value, '$.support'), 0) AS REAL) AS support,
+               CAST(COALESCE(json_extract(signal.value, '$.exceeding'), 0) AS REAL) AS exceeding,
+               COALESCE(f.trend_vpm, 0) AS trend_vpm
+        FROM observations o
+        JOIN pulls p ON p.id = o.pull_id AND p.status = 'success'
+        JOIN assessments a ON a.observation_id = o.id
+        JOIN features f ON f.observation_id = o.id
+        CROSS JOIN json_each(a.result_json) AS signal
+        WHERE signal.key IN ('level', 'velocity', 'acceleration', 'milestone')
+          AND o.observed_at IS NOT NULL
+          AND o.viewers IS NOT NULL
+          AND o.room_id IS NOT NULL
+        ORDER BY o.observed_at, o.id
         """
     ).fetchall()
 
-    hours = [dt.datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S") for row in rows]
-    viewers = [row[1] for row in rows]
-    counts = [row[2] for row in rows]
-    return hours, viewers, counts
+    # Group the raw signal rows by observation, then let the UI script's own
+    # rarity functions decide the rarest signal and whether it is "rare".
+    by_obs = {}
+    for (obs_id, observed_at, viewers, source, room_id, signal_key,
+         support, exceeding, trend_vpm) in rows:
+        bucket = by_obs.setdefault(obs_id, {
+            "observed_at": observed_at,
+            "viewers": viewers,
+            "source": source,
+            "room_id": room_id,
+            "signals": [],
+        })
+        bucket["signals"].append({
+            "signal": signal_key,
+            "support": support,
+            "exceeding": exceeding,
+            "trend_vpm": trend_vpm,
+        })
+
+    points = []
+    for obs in by_obs.values():
+        best = None
+        best_score = None
+        # Visit signals in desktop_ui.best_rarity()'s fixed order so exact
+        # ties resolve the same way the UI does.
+        for s in sorted(obs["signals"],
+                        key=lambda s: SIGNAL_ORDER.index(s["signal"])):
+            score = rarity_score(s["support"], s["exceeding"])
+            if score is None:
+                continue  # below minimum support -> not a usable signal
+            if best_score is None or score > best_score:
+                best, best_score = s, score
+        if best is None:
+            continue  # no qualifying signal at all
+        if best_score < RARE_SCORE_MIN:
+            continue  # does not fulfil the rare criteria
+        points.append({
+            "observed_at": dt.datetime.utcfromtimestamp(obs["observed_at"]),
+            "viewers": obs["viewers"],
+            "source": obs["source"],
+            "room_id": obs["room_id"],
+            "signal": best["signal"],
+            "support": best["support"],
+            "exceeding": best["exceeding"],
+            "score": best_score,
+            "odds_text": rarity_text(best["support"], best["exceeding"]),
+            "band_color": rarity_band(best["support"], best["exceeding"],
+                                     best["trend_vpm"] > 0),
+        })
+    return points
 
 
 def main():
@@ -189,7 +233,7 @@ def main():
     conn = sqlite3.connect(str(db_path))
     try:
         hours, streamers, avg_viewers, obs_counts = fetch_hourly(conn)
-        coral_hours, coral_viewers, coral_counts = fetch_coral_plus_hourly(conn)
+        rare_points = fetch_rare_anomalies(conn)
     finally:
         conn.close()
 
@@ -230,23 +274,29 @@ def main():
                          xytext=(0, 8), ha="center", fontsize=7)
     fig2.tight_layout()
 
-    # ---- Graph 3: Coral+ streamer sizes per hour ----
+    # ---- Graph 3: Every rare anomaly datapoint, in the UI's 1-in-N rarity ----
     fig3, ax3 = plt.subplots(figsize=(11, 5))
-    if coral_hours:
-        ax3.plot(coral_hours, coral_viewers, marker="D", linestyle="-",
-                 color="#ff5c7a", linewidth=2)
-        for x, y, count in zip(coral_hours, coral_viewers, coral_counts):
-            ax3.annotate(f"{y:,.0f}\n(n={count})", (x, y),
-                         textcoords="offset points", xytext=(0, 8),
-                         ha="center", fontsize=7)
+    if rare_points:
+        xs = [p["observed_at"] for p in rare_points]
+        ys = [p["viewers"] for p in rare_points]
+        colors = [p["band_color"] for p in rare_points]
+        # One marker per datapoint (no averaging), coloured by the UI rarity band.
+        ax3.scatter(xs, ys, c=colors, s=45, edgecolors="#1f2330",
+                    linewidths=0.5, zorder=3)
+        # Annotate EVERY single datapoint with its "1 in N" rarity label.
+        for p in rare_points:
+            ax3.annotate(p["odds_text"], (p["observed_at"], p["viewers"]),
+                         textcoords="offset points", xytext=(0, 6),
+                         ha="center", fontsize=6, color="#333333")
     else:
-        ax3.text(0.5, 0.5, "No coral+ streams found", transform=ax3.transAxes,
-                 ha="center", va="center")
-    ax3.set_title("Coral+ Streams: Viewer Size by Hour", fontsize=14, fontweight="bold")
-    ax3.set_xlabel("Hour")
-    ax3.set_ylabel("Average viewers at first consecutive hit")
+        ax3.text(0.5, 0.5, "No rare anomaly datapoints found",
+                 transform=ax3.transAxes, ha="center", va="center")
+    ax3.set_title("Rare anomaly datapoints: viewer size (1 in N rarity)",
+                  fontsize=14, fontweight="bold")
+    ax3.set_xlabel("Time observed")
+    ax3.set_ylabel("Viewers")
     ax3.grid(True, alpha=0.3)
-    if coral_hours:
+    if rare_points:
         ax3.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M"))
         ax3.xaxis.set_major_locator(mdates.HourLocator(interval=1))
     fig3.autofmt_xdate(rotation=30)
@@ -254,6 +304,7 @@ def main():
 
     print(f"Showing 3 graphs across {len(hours)} hours "
           f"({hours[0].strftime('%Y-%m-%d %H:%M')} -> {hours[-1].strftime('%Y-%m-%d %H:%M')}).")
+    print(f"Rare anomaly datapoints (1 in 10 or rarer): {len(rare_points)}")
     print("Close the graph windows to exit.")
 
     plt.show()
