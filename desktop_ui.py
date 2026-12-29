@@ -88,6 +88,13 @@ RARITY_CYAN = "#2fd4e0"
 # Treeview base (#191a21) and wash out every row.
 EARLY_ROCKET_GREEN = "#5fe37a"
 EARLY_ROCKET_BG = "#1e3a28"
+# Flash background for a friend row when they come online. The row
+# blinks between a bright green and the tree base so the arrival is
+# visible at a glance, independent of the (untrusted) sound alert.
+FRIEND_FLASH_BG_ON = "#5fe37a"
+FRIEND_FLASH_BG_OFF = "#191a21"
+FRIEND_FLASH_TICKS = 12
+FRIEND_FLASH_INTERVAL_MS = 250
 # Maps each rarity colour to the Treeview tag name that carries it.
 # rarity_band() returns a colour; the tag applied to a row must be the
 # tag NAME registered via tag_configure, not the colour string itself.
@@ -764,7 +771,10 @@ class HistoryStore:
             f"{source}: {collected:,} sessions collected. Percentiles need {MIN_SUPPORT}+ "
             "distinct sessions at a similar age."
         )
-        return {"rows": rows, "alerts": alerts, "calibration": calibration}
+        return {
+            "rows": rows, "alerts": alerts, "calibration": calibration,
+            "sessions_collected": collected,
+        }
     def _session_for(self, db, source, item, now):
         start = item["reported_start"]
         session = db.execute(
@@ -1519,6 +1529,10 @@ class DesktopMonitor:
         self.blocked_keys_cache = set()
         self.priority_keys_cache = set()
         self.friends_tree = None
+        self._flash_timer = None
+        self._flash_state = {}
+        self.sessions_collected = 0
+        self.last_refresh_time = ""
         self.identity_menu = None
         self._rarity_tooltip = None
         self._rarity_tooltip_label = None
@@ -1744,33 +1758,32 @@ class DesktopMonitor:
         self.tree.bind("<Motion>", self._show_rarity_tooltip)
         self.tree.bind("<Leave>", self._hide_rarity_tooltip)
         self.tree.bind("<MouseWheel>", self._hide_rarity_tooltip)
-        self.tree.bind("<<TreeviewSelect>>", self.show_details)
         self.tree.bind("<Button-3>", self.show_identity_menu)
         scrollbar = ttk.Scrollbar(table_frame, orient="vertical", command=self._tree_scroll)
         self.tree.configure(yscrollcommand=scrollbar.set)
         self.tree.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
 
-        self.detail_label = ttk.Label(outer, text="Select a stream for evidence.", wraplength=410)
-        self.detail_label.pack(fill="x", pady=(6, 0))
-        self.calibration_label = ttk.Label(
-            outer, text="Calibration: provisional (collecting history).", wraplength=410
+        # Bottom panel: a compact stats line (sessions collected + data
+        # age / last refresh) above the friends list. The friends list
+        # lives here at the bottom of the Monitor tab; a friend coming
+        # online flashes their row so the arrival is seen, not just heard.
+        self.stats_label = ttk.Label(
+            outer, text="No data yet.", wraplength=410
         )
-        self.calibration_label.pack(fill="x", pady=(4, 0))
-        self.stale_label = ttk.Label(outer, text="No data yet.", wraplength=410)
-        self.stale_label.pack(fill="x")
-        self.status_label = ttk.Label(outer, text="Starting local feed service…", wraplength=410)
-        self.status_label.pack(fill="x", pady=(8, 0))
-
-        friends = ttk.Frame(self.notebook, padding=10)
-        self.notebook.add(friends, text="Friends")
+        self.stats_label.pack(fill="x", pady=(6, 0))
+        friends_panel = ttk.Frame(outer)
+        friends_panel.pack(fill="x", pady=(0, 4))
         ttk.Label(
-            friends,
-            text="Priority identities. Right-click a stream on the Monitor tab to tag or block.",
+            friends_panel,
+            text="Friends - double-click to open, right-click to manage",
             wraplength=410,
-        ).pack(fill="x", pady=(0, 6))
+        ).pack(fill="x", pady=(0, 4))
         friends_columns = ("name", "source", "status", "priority", "blocked")
-        self.friends_tree = ttk.Treeview(friends, columns=friends_columns, show="headings", selectmode="browse")
+        self.friends_tree = ttk.Treeview(
+            friends_panel, columns=friends_columns, show="headings",
+            selectmode="browse", height=5,
+        )
         self.friends_tree.heading("name", text="IDENTITY")
         self.friends_tree.heading("source", text="SOURCE")
         self.friends_tree.heading("status", text="STATUS")
@@ -1783,14 +1796,18 @@ class DesktopMonitor:
         self.friends_tree.column("blocked", width=70, minwidth=55, anchor="center", stretch=False)
         self.friends_tree.tag_configure("online", foreground="#53c8ff")
         self.friends_tree.tag_configure("offline", foreground="#b7bac4")
+        self.friends_tree.tag_configure("flash_on", background=FRIEND_FLASH_BG_ON)
+        self.friends_tree.tag_configure("flash_off", background=FRIEND_FLASH_BG_OFF)
         self.friends_tree.bind("<Double-1>", self.open_friend_stream)
         self.friends_tree.bind("<Button-3>", self.show_friend_menu)
-        friends_scroll = ttk.Scrollbar(friends, orient="vertical", command=self.friends_tree.yview)
+        friends_scroll = ttk.Scrollbar(friends_panel, orient="vertical", command=self.friends_tree.yview)
         self.friends_tree.configure(yscrollcommand=friends_scroll.set)
         self.friends_tree.pack(side="left", fill="both", expand=True)
         friends_scroll.pack(side="right", fill="y")
-        ttk.Button(friends, text="Refresh", command=self.refresh_friends).pack(fill="x", pady=(6, 0))
+        ttk.Button(friends_panel, text="Refresh", command=self.refresh_friends).pack(fill="x", pady=(4, 0))
         self.refresh_friends()
+        self.status_label = ttk.Label(outer, text="Starting local feed service…", wraplength=410)
+        self.status_label.pack(fill="x", pady=(6, 0))
 
     def _connect_backend(self):
         client = BackendClient(self.module_root)
@@ -1927,10 +1944,9 @@ class DesktopMonitor:
             self.rows = state["rows"]
             self._update_down_strikes()
             if report:
-                self.calibration_label.configure(text=report["calibration"])
+                self.sessions_collected = report.get("sessions_collected", 0)
                 self.deliver_alerts(report["alerts"], history=self.histories.get(source))
             else:
-                self.calibration_label.configure(text="History unavailable; fixed-threshold alerts only (provisional).")
                 self.deliver_fallback_hits(source)
             render_start = time.time()
             self.render_streams()
@@ -1945,6 +1961,8 @@ class DesktopMonitor:
                 pulled_time = datetime.fromisoformat(pulled_at.replace("Z", "+00:00")).astimezone().strftime("%H:%M:%S")
             except (AttributeError, TypeError, ValueError, OverflowError):
                 pulled_time = time.strftime("%H:%M:%S")
+            self.last_refresh_time = pulled_time
+            self.update_stats_line()
             self.status_label.configure(
                 text=f"{len(self.visible_rooms)} shown / {len(self.streams)} active · updated {pulled_time}"
             )
@@ -2287,40 +2305,6 @@ class DesktopMonitor:
             self._rarity_tooltip_label = None
             self._rarity_tooltip_text = None
 
-    def show_details(self, _event=None):
-        selected = self.tree.selection()
-        if not selected:
-            return
-        row = self.rows.get(selected[0].split("-", 1)[1])
-        if not row:
-            self.detail_label.configure(text="No stored evidence for this stream.")
-            return
-        features, assessment = row["features"], row["assessment"]
-        peak = "?" if features["peak"] is None else f"{features['peak']:,}"
-        parts = [f"Session peak {peak}", f"data {features['quality']}"]
-        for name in ("level", "velocity", "acceleration", "milestone", "follower_context"):
-            result = assessment.get(name)
-            if not result:
-                continue
-            if result.get("percentile") is None:
-                rank = "n/a"
-            else:
-                _, _odds, _ = rarity_odds(result.get("support", 0), result.get("exceeding", 0))
-                rank = _odds
-            low, high = result["window"]
-            parts.append(
-                f"{name.replace('_', ' ')} {rank} ({result['confidence']}, {result['support']} sessions, "
-                f"{low / 60:.0f}-{high / 60:.0f}m)"
-            )
-        likelihood = assessment.get("likelihood")
-        if likelihood:
-            parts.append(
-                f"{likelihood['share']:.0%} of {likelihood['support']} similar followed sessions doubled "
-                "(+100 minimum) within 30m"
-            )
-        if row["reason"]:
-            parts.append(f"Latest alert: {row['reason']}")
-        self.detail_label.configure(text=" · ".join(parts))
     def show_identity_menu(self, event):
         iid = self.tree.identify_row(event.y)
         if not iid:
@@ -2412,10 +2396,13 @@ class DesktopMonitor:
             name = record["handle"] or record["nickname"] or record["creator_key"]
             status = "online" if iid in online else "offline"
             self.friend_records[iid] = record
+            tag_list = [status]
+            if iid in self._flash_state:
+                tag_list.append("flash_on" if self._flash_state[iid]["on"] else "flash_off")
             self.friends_tree.insert(
                 "", "end", iid=iid,
                 values=(name, record["source"], status.upper(), "yes" if record["priority"] else "", "yes" if record["blocked"] else ""),
-                tags=(status,),
+                tags=tuple(tag_list),
             )
         kept = [item for item in selected if item in self.friend_records]
         if kept:
@@ -2472,11 +2459,56 @@ class DesktopMonitor:
             return
         self.priority_online.add(key)
         self.hit_label.configure(text=f"FRIEND ONLINE: {display}", wraplength=410)
+        self._start_flash(key)
         play_friend_sound()
         try:
             self.root.bell()
         except tk.TclError:
             pass
+
+    def _start_flash(self, key):
+        """Begin blinking a friend row's background when they come online.
+        The flash is independent of the sound alert so the arrival is
+        visible even if the sound is missed."""
+        if self.friends_tree is None:
+            return
+        if not self.friends_tree.exists(key):
+            return
+        self._flash_state[key] = {
+            "iid": key, "left": FRIEND_FLASH_TICKS, "on": True,
+        }
+        if self._flash_timer is None:
+            self._flash_timer = self.root.after(
+                FRIEND_FLASH_INTERVAL_MS, self._flash_tick
+            )
+
+    def _flash_tick(self):
+        self._flash_timer = None
+        if self.closed:
+            return
+        for key in list(self._flash_state):
+            state = self._flash_state[key]
+            if key not in self.priority_online:
+                # went offline mid-flash: settle and stop
+                if self.friends_tree.exists(state["iid"]):
+                    self.friends_tree.item(state["iid"], tags=("offline",))
+                del self._flash_state[key]
+                continue
+            state["left"] -= 1
+            on = state["on"]
+            state["on"] = not on
+            if state["left"] <= 0:
+                if self.friends_tree.exists(state["iid"]):
+                    self.friends_tree.item(state["iid"], tags=("online",))
+                del self._flash_state[key]
+            else:
+                bg_tag = "flash_on" if on else "flash_off"
+                if self.friends_tree.exists(state["iid"]):
+                    self.friends_tree.item(state["iid"], tags=("online", bg_tag))
+        if self._flash_state and not self.closed:
+            self._flash_timer = self.root.after(
+                FRIEND_FLASH_INTERVAL_MS, self._flash_tick
+            )
     def check_priority_online(self, source):
         if self.history is None:
             return
@@ -2535,12 +2567,19 @@ class DesktopMonitor:
             except tk.TclError:
                 pass
     def update_staleness(self):
+        self.update_stats_line()
+
+    def update_stats_line(self):
         if self.last_success_at is None:
+            self.stats_label.configure(text="No data yet.")
             return
-        refresh = self.refresh_seconds()
         age = time.time() - self.last_success_at
-        state = "STALE" if age > max(180, refresh * 2) else "Fresh"
-        self.stale_label.configure(text=f"{state}: {self.current_source} data is {age:.0f}s old.")
+        refresh = self.refresh_seconds()
+        state = "stale" if age > max(180, refresh * 2) else "fresh"
+        refreshed = self.last_refresh_time or "—"
+        self.stats_label.configure(
+            text=f"{self.sessions_collected:,} sessions · data {state} {age:.0f}s · refreshed {refreshed}"
+        )
 
     def maximum_followers(self):
         try:
@@ -2911,6 +2950,12 @@ class DesktopMonitor:
                 self.root.after_cancel(self.auto_refresh_after)
             except tk.TclError:
                 pass
+        if self._flash_timer is not None:
+            try:
+                self.root.after_cancel(self._flash_timer)
+            except tk.TclError:
+                pass
+            self._flash_timer = None
         if self.backend:
             self.backend.close()
         self.root.destroy()
