@@ -40,6 +40,13 @@ CUTOFF_AGE_SECONDS = 420
 CUTOFF_TOP_N = 3
 SOURCE_TIKTOK = "TikTok"
 SOURCE_BUZZCAST = "BuzzCast Latest"
+# Per-source history databases. BuzzCast keeps the original
+# history.sqlite3; TikTok gets its own history_tiktok.sqlite3 so the
+# two sources' observations, features, alerts and pulls stay fully
+# separate. Each HistoryStore runs the same SCHEMA_V1-V4 migrations
+# (including the covering index) against its own file.
+HISTORY_BUZZCAST_DB = "history.sqlite3"
+HISTORY_TIKTOK_DB = "history_tiktok.sqlite3"
 VIEW_HOT = "Hot Now"
 VIEW_RISING = "Rising / Early Breakout"
 MAX_PAGES = "10"
@@ -1521,11 +1528,39 @@ class DesktopMonitor:
         self.stats_records = []
         self.stats_sort_key = "peak"
         self.stats_sort_reverse = True
-        try:
-            self.history = HistoryStore(app_data_directory() / "history.sqlite3")
-        except (OSError, RuntimeError, sqlite3.Error) as error:
-            self.history = None
-            self.history_error = str(error)
+        # Per-source history databases: BuzzCast keeps the original
+        # history.sqlite3, TikTok gets its own history_tiktok.sqlite3.
+        # Both are pulled in parallel on every refresh and never share a
+        # SQLite file, so their derive stages run concurrently with no
+        # lock contention. self.history is the BuzzCast store (the
+        # original) and is also the identity/friends/priority store,
+        # since identity keys are already source-scoped ("TikTok:handle").
+        self.histories = {}
+        self.history_errors = {}
+        for _source, _db_name in (
+            (SOURCE_BUZZCAST, HISTORY_BUZZCAST_DB),
+            (SOURCE_TIKTOK, HISTORY_TIKTOK_DB),
+        ):
+            try:
+                self.histories[_source] = HistoryStore(
+                    app_data_directory() / _db_name
+                )
+            except (OSError, RuntimeError, sqlite3.Error) as error:
+                self.histories[_source] = None
+                self.history_errors[_source] = str(error)
+        self.history = self.histories.get(SOURCE_BUZZCAST)
+        self.history_error = self.history_errors.get(SOURCE_BUZZCAST)
+        # Per-source cached pull results, so switching the Feed
+        # dropdown re-renders instantly from the last pull of that
+        # source while both sources keep pulling in parallel.
+        self._source_state = {
+            source: {"streams": [], "rows": {}, "last_success_at": None, "error": None}
+            for source in (SOURCE_BUZZCAST, SOURCE_TIKTOK)
+        }
+        # Number of pull workers still in flight. Both sources are
+        # pulled on every refresh; the button stays disabled until
+        # both have reported back.
+        self._pending_pulls = 0
         self._load_identity_caches()
 
         root.title("LIVE Monitor")
@@ -1808,20 +1843,28 @@ class DesktopMonitor:
     def pull_now(self):
         if self.backend is None or self.pull_in_progress:
             return
-        source = self.source_var.get()
         # Mirror the diagnostics checkbox into a plain bool so the
         # pull worker thread can read it safely (Tk vars are main-thread
         # only).
         self._diag_enabled = bool(self.diagnostic_var.get())
+        # Pull BOTH sources in parallel. Each source has its own
+        # HistoryStore (its own SQLite file in WAL mode), so the two
+        # derive stages run concurrently with no lock contention and
+        # no slowdown: the wall-clock cost is the slower source, not the
+        # sum. This builds the TikTok database alongside BuzzCast.
+        sources = (SOURCE_BUZZCAST, SOURCE_TIKTOK)
         self.pull_in_progress = True
+        self._pending_pulls = len(sources)
         self.pull_button.configure(state="disabled")
         self.source_combo.configure(state="disabled")
-        self.status_label.configure(text=f"Refreshing {source} streams…")
-        threading.Thread(target=self._pull_worker, args=(source,), daemon=True).start()
+        self.status_label.configure(text="Refreshing BuzzCast + TikTok streams…")
+        for source in sources:
+            threading.Thread(target=self._pull_worker, args=(source,), daemon=True).start()
 
     def _pull_worker(self, source):
         started = time.time()
         data, failure, report = None, None, None
+        history = self.histories.get(source)
         max_pages = self.max_pages()
         self._diag("pull start", source=source, max_pages=max_pages)
         pull_start = time.time()
@@ -1835,72 +1878,91 @@ class DesktopMonitor:
             self._diag("backend pull FAILED", elapsed_s=f"{pull_elapsed:.2f}", error=failure[:120])
         else:
             self._diag("backend pull done", elapsed_s=f"{pull_elapsed:.2f}", streams=stream_count)
-        if self.history:
+        if history:
             derive_start = time.time()
             try:
                 if failure is None:
-                    report = self.history.record_success(source, data, started, blacklist=self.blacklist_var.get(), max_pages=max_pages)
+                    report = history.record_success(source, data, started, blacklist=self.blacklist_var.get(), max_pages=max_pages)
                 else:
-                    self.history.record_failure(source, started, failure, max_pages=max_pages)
-                self.history_error = None
+                    history.record_failure(source, started, failure, max_pages=max_pages)
+                self.history_errors[source] = None
             except Exception as error:
-                self.history_error = str(error)
+                self.history_errors[source] = str(error)
             derive_elapsed = time.time() - derive_start
             rows = len(report["rows"]) if report else 0
             alerts = len(report["alerts"]) if report else 0
-            self._diag("history+derive done", elapsed_s=f"{derive_elapsed:.2f}", rows=rows, alerts=alerts)
+            self._diag("history+derive done", source=source, elapsed_s=f"{derive_elapsed:.2f}", rows=rows, alerts=alerts)
         total_elapsed = time.time() - started
-        self._diag("worker complete", total_s=f"{total_elapsed:.2f}")
+        self._diag("worker complete", source=source, total_s=f"{total_elapsed:.2f}")
         try:
             self.root.after(0, self.apply_pull_result, data, failure, source, report)
         except (tk.TclError, RuntimeError):
             pass
+
     def apply_pull_result(self, data, error, source=None, report=None):
         if self.closed:
+            return
+        source = source or self.source_var.get()
+        state = self._source_state.setdefault(
+            source, {"streams": [], "rows": {}, "last_success_at": None, "error": None}
+        )
+        if error:
+            state["error"] = error
+            backoff = max(self.refresh_seconds(), RETRY_BACKOFF_SECONDS)
+            self.status_label.configure(
+                text=f"{source} refresh failed: {error} (retrying in {backoff}s)"
+            )
+        else:
+            state["error"] = None
+            state["streams"] = data.get("streams") or []
+            state["streams"].sort(key=lambda stream: room_viewers(stream_room(stream, source)), reverse=True)
+            state["rows"] = report["rows"] if report else {}
+            state["last_success_at"] = time.time()
+        # Only the currently-displayed source drives the tree render and
+        # alert delivery. The other source's result is stored so a feed
+        # switch re-renders instantly, but does not disturb the view.
+        if source == self.current_source:
+            self.last_success_at = state["last_success_at"]
+            self.streams = state["streams"]
+            self.rows = state["rows"]
+            self._update_down_strikes()
+            if report:
+                self.calibration_label.configure(text=report["calibration"])
+                self.deliver_alerts(report["alerts"], history=self.histories.get(source))
+            else:
+                self.calibration_label.configure(text="History unavailable; fixed-threshold alerts only (provisional).")
+                self.deliver_fallback_hits(source)
+            render_start = time.time()
+            self.render_streams()
+            self.check_priority_online(source)
+            self.check_cyan_hits(source)
+            render_elapsed = time.time() - render_start
+            self._diag("render done", source=source, elapsed_s=f"{render_elapsed:.2f}", shown=len(self.visible_rooms), active=len(self.streams))
+            if self.history_window is not None and self.history_window.winfo_exists():
+                self.refresh_alert_history()
+            pulled_at = data.get("pulled_at") if data else None
+            try:
+                pulled_time = datetime.fromisoformat(pulled_at.replace("Z", "+00:00")).astimezone().strftime("%H:%M:%S")
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                pulled_time = time.strftime("%H:%M:%S")
+            self.status_label.configure(
+                text=f"{len(self.visible_rooms)} shown / {len(self.streams)} active · updated {pulled_time}"
+            )
+        # Re-arm only when every source has reported back.
+        self._pending_pulls -= 1
+        if self._pending_pulls > 0:
             return
         self.pull_in_progress = False
         self.pull_button.configure(state="normal")
         self.source_combo.configure(state="readonly")
-        source = source or self.source_var.get()
-        if error:
-            retained = f" Showing retained {self.current_source} data." if self.streams else ""
-            backoff = max(self.refresh_seconds(), RETRY_BACKOFF_SECONDS)
-            self.status_label.configure(
-                text=f"{source} refresh failed: {error}{retained} "
-                f"(retrying in {backoff}s)"
-            )
-            self.schedule_auto_refresh(force_seconds=backoff)
-            return
-        self.current_source = source
-        self.last_success_at = time.time()
-        self.streams = data.get("streams") or []
-        self.streams.sort(key=lambda stream: room_viewers(stream_room(stream, source)), reverse=True)
-        self.rows = report["rows"] if report else {}
-        self._update_down_strikes()
-        if report:
-            self.calibration_label.configure(text=report["calibration"])
-            self.deliver_alerts(report["alerts"])
+        if self.current_source in self.history_errors and self.history_errors[self.current_source]:
+            warning = f" · history error: {self.history_errors[self.current_source]}"
         else:
-            self.calibration_label.configure(text="History unavailable; fixed-threshold alerts only (provisional).")
-            self.deliver_fallback_hits(source)
-        render_start = time.time()
-        self.render_streams()
-        self.check_priority_online(source)
-        self.check_cyan_hits(source)
-        render_elapsed = time.time() - render_start
-        self._diag("render done", elapsed_s=f"{render_elapsed:.2f}", shown=len(self.visible_rooms), active=len(self.streams))
-        if self.history_window is not None and self.history_window.winfo_exists():
-            self.refresh_alert_history()
-        pulled_at = data.get("pulled_at")
-        try:
-            pulled_time = datetime.fromisoformat(pulled_at.replace("Z", "+00:00")).astimezone().strftime("%H:%M:%S")
-        except (AttributeError, TypeError, ValueError, OverflowError):
-            pulled_time = time.strftime("%H:%M:%S")
-        warning = f" · history error: {self.history_error}" if self.history_error else ""
-        self.status_label.configure(
-            text=f"{len(self.visible_rooms)} shown / {len(self.streams)} active · updated {pulled_time}{warning}"
-        )
+            warning = ""
+        if not self.status_label.cget("text").startswith("Refreshing"):
+            self.status_label.configure(text=self.status_label.cget("text") + warning)
         self.schedule_auto_refresh()
+
     def _update_down_strikes(self):
         for room_id, row in self.rows.items():
             features = row.get("features") or {}
@@ -1910,7 +1972,9 @@ class DesktopMonitor:
             else:
                 self.down_strikes[room_id] = self.down_strikes.get(room_id, 0) + 1
 
-    def deliver_alerts(self, alerts):
+    def deliver_alerts(self, alerts, history=None):
+        # history routes mark_delivered to the correct per-source
+        # store (alerts live in the source's own DB).
         fresh = [alert for alert in alerts if not alert["startup"]]
         if not fresh:
             if alerts:
@@ -1930,8 +1994,10 @@ class DesktopMonitor:
             wraplength=410,
         )
         self.root.bell()
+        store = history or self.history
         try:
-            self.history.mark_delivered([alert["id"] for alert in shown])
+            if store:
+                store.mark_delivered([alert["id"] for alert in shown])
         except sqlite3.Error as error:
             self.history_error = str(error)
     def deliver_fallback_hits(self, source):
@@ -2526,8 +2592,21 @@ class DesktopMonitor:
         self.root.after(1000, self.update_durations)
 
     def provider_changed(self, _event=None):
-        if self.backend is not None:
-            self.pull_now()
+        # Both sources are pulled in parallel on every refresh, so
+        # switching the Feed just re-renders from the cached result of
+        # the newly-selected source (instant) instead of re-pulling.
+        self.current_source = self.source_var.get()
+        state = self._source_state.get(self.current_source) or {}
+        self.streams = state.get("streams") or []
+        self.rows = state.get("rows") or {}
+        self.last_success_at = state.get("last_success_at")
+        if self.current_source in self.history_errors:
+            self.history_error = self.history_errors[self.current_source]
+        self._update_down_strikes()
+        self.render_streams()
+        self.check_priority_online(self.current_source)
+        self.check_cyan_hits(self.current_source)
+        self.update_staleness()
 
     def open_selected_stream(self, event):
         iid = self.tree.identify_row(event.y)
@@ -2583,8 +2662,22 @@ class DesktopMonitor:
         self.refresh_alert_history()
     def refresh_alert_history(self):
         try:
-            alerts = self.history.alert_history()
-            summary = self.history.evaluation_summary()
+            # Alerts live in each source's own DB, so merge both.
+            # Alert ids are per-DB autoincrement, so key rows by
+            # source:id to avoid collisions between the two stores.
+            alerts = []
+            for _source in (SOURCE_BUZZCAST, SOURCE_TIKTOK):
+                store = self.histories.get(_source)
+                if store is None:
+                    continue
+                alerts.extend(store.alert_history())
+            summary_parts = []
+            for _source in (SOURCE_BUZZCAST, SOURCE_TIKTOK):
+                store = self.histories.get(_source)
+                if store is None:
+                    continue
+                summary_parts.append(store.evaluation_summary())
+            summary = "\n".join(part for part in summary_parts if part)
         except sqlite3.Error as error:
             self.status_label.configure(text=f"Could not read alert history: {error}")
             return
@@ -2592,8 +2685,10 @@ class DesktopMonitor:
         scroll_position = self.alert_tree.yview()[0]
         self.alert_tree.delete(*self.alert_tree.get_children())
         self.alert_records = {}
+        # Sort newest first across both stores.
+        alerts.sort(key=lambda alert: alert["created_at"], reverse=True)
         for alert in alerts:
-            iid = str(alert["id"])
+            iid = f"{alert['source']}:{alert['id']}"
             outcome = json.loads(alert["outcome_json"] or "{}")
             future = outcome.get("observed_future_peak")
             self.alert_records[iid] = alert
@@ -2619,8 +2714,12 @@ class DesktopMonitor:
         alert = self.alert_records[selected[0]]
         if state == "opened" and not self.open_room(json.loads(alert["room_json"])):
             return
+        # Alerts live in each source's own DB, so route the state
+        # update to the store that holds this alert.
+        store = self.histories.get(alert.get("source")) or self.history
         try:
-            self.history.set_alert_state(alert["id"], state)
+            if store:
+                store.set_alert_state(alert["id"], state)
         except sqlite3.Error as error:
             self.status_label.configure(text=f"Could not update the alert: {error}")
             return
@@ -2728,13 +2827,32 @@ class DesktopMonitor:
             return str(value)
         return value or "—"
 
+    def _leaderboard_stats(self, source, bracket):
+        # Stats live in each source's own DB. When source is None
+        # ("All"), merge both stores' leaderboards. Each store's
+        # session_id is a per-DB autoincrement, so prefix the row
+        # with its source to avoid collisions.
+        rows = []
+        stores = (
+            [self.histories.get(source)] if source
+            else [self.histories.get(SOURCE_BUZZCAST), self.histories.get(SOURCE_TIKTOK)]
+        )
+        for store in stores:
+            if store is None:
+                continue
+            for row in store.leaderboard_stats(source=source, bracket=bracket):
+                row = dict(row)
+                row["_source"] = row.get("source") or source
+                rows.append(row)
+        return rows
+
     def refresh_stats_window(self):
         if self.stats_tree is None:
             return
         try:
             source = None if self.stats_source_var.get() == "All" else self.stats_source_var.get()
             bracket = self.stats_bracket_var.get()
-            stats = self.history.leaderboard_stats(source=source, bracket=bracket)
+            stats = self._leaderboard_stats(source, bracket)
         except sqlite3.Error as error:
             self.stats_summary_label.configure(text=f"Could not read stats: {error}")
             return
@@ -2753,7 +2871,7 @@ class DesktopMonitor:
         self.stats_tree.delete(*self.stats_tree.get_children())
         self.stats_records = {}
         for row in stats:
-            iid = str(row["session_id"])
+            iid = f"{row.get('_source', '')}:{row['session_id']}"
             band = "top" if (row["peak"] or 0) >= 1000 else "high" if (row["peak"] or 0) >= 500 else "hit" if (row["peak"] or 0) >= 100 else None
             tags = (band,) if band else ()
             values = tuple(self._stats_value(row, c[0]) for c in self.STATS_COLUMNS)
