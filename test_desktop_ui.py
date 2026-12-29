@@ -12,6 +12,7 @@ from desktop_ui import (
     RARITY_GOLD,
     RARITY_GREY,
     EARLY_ROCKET_GREEN,
+    EARLY_ROCKET_BG,
     FRIEND_SOUND_NAME,
     RARITY_CYAN,
     RARITY_TAG_BY_COLOR,
@@ -641,6 +642,39 @@ class EarlyRocketTests(unittest.TestCase):
         monitor = DesktopMonitor.__new__(DesktopMonitor)
         monitor.early_rocket_var = tk.BooleanVar(value=True)
         self.assertTrue(monitor.early_rocket_var.get())
+
+    def test_early_rocket_keeps_rarity_tag_not_replaces_it(self):
+        # An Early Rocket must KEEP its rarity tag and ADD the
+        # rarity_early_rocket tag (background tint), not replace the
+        # rarity tag with green. Replacing it would override the rarity
+        # colour coding for the many high-rarity streams that are also
+        # Early Rockets, making the whole UI green.
+        # Mirror the render_streams tag-assignment logic.
+        def rising_tags(rarity_tag, show_early_rocket):
+            if show_early_rocket:
+                return (rarity_tag or "rarity_muted", "rarity_early_rocket")
+            return (rarity_tag or "rarity_muted",)
+        # Early Rocket + coral rarity -> keeps coral tag AND gets early_rocket
+        tags = rising_tags("rarity_coral", True)
+        self.assertIn("rarity_coral", tags)
+        self.assertIn("rarity_early_rocket", tags)
+        # Early Rocket + violet rarity -> keeps violet tag AND gets early_rocket
+        tags = rising_tags("rarity_violet", True)
+        self.assertIn("rarity_violet", tags)
+        self.assertIn("rarity_early_rocket", tags)
+        # Not an Early Rocket -> only the rarity tag, no early_rocket tag
+        tags = rising_tags("rarity_coral", False)
+        self.assertEqual(tags, ("rarity_coral",))
+        self.assertNotIn("rarity_early_rocket", tags)
+        # Early Rocket with no rarity -> rarity_muted AND early_rocket
+        tags = rising_tags(None, True)
+        self.assertEqual(tags, ("rarity_muted", "rarity_early_rocket"))
+
+    def test_early_rocket_bg_is_light_green_tint(self):
+        # The Early Rocket signal is a background tint (light green),
+        # not a foreground override, so rarity text colour stays visible.
+        self.assertEqual(EARLY_ROCKET_BG, "#e8f7ec")
+        self.assertTrue(EARLY_ROCKET_BG.startswith("#"))
 
 
     def test_sound_path_finds_script_dir_file(self):

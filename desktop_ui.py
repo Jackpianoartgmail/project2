@@ -69,8 +69,11 @@ RARITY_CYAN = "#2fd4e0"
 # Green for Early Rocket streams shown via the Early Rocket checkbox.
 # An Early Rocket is an alert type: a young stream (age <= 10 min) that
 # hits viewer thresholds with rare signals. These are pulled into the
-# main Rising UI and coloured green regardless of their rarity band.
+# main Rising UI. They KEEP their rarity band colour (gold/cyan/coral/
+# violet/blue/grey) and get a light-green background tint so they stay
+# identifiable without overriding the rarity colour coding.
 EARLY_ROCKET_GREEN = "#5fe37a"
+EARLY_ROCKET_BG = "#e8f7ec"
 # Maps each rarity colour to the Treeview tag name that carries it.
 # rarity_band() returns a colour; the tag applied to a row must be the
 # tag NAME registered via tag_configure, not the colour string itself.
@@ -1642,7 +1645,7 @@ class DesktopMonitor:
         self.tree.tag_configure("high", foreground="#ffc857")
         self.tree.tag_configure("top", foreground="#ff718a")
         self.tree.tag_configure("up", foreground="#5fe37a")
-        self.tree.tag_configure("rarity_early_rocket", foreground=EARLY_ROCKET_GREEN)
+        self.tree.tag_configure("rarity_early_rocket", background=EARLY_ROCKET_BG)
         self.tree.tag_configure("down", foreground="#ff6b6b")
         for _band, _col in (("rarity_muted", RARITY_GREY), ("rarity_blue", RARITY_BLUE),
                             ("rarity_gold", RARITY_GOLD), ("rarity_cyan", RARITY_CYAN),
@@ -1989,7 +1992,10 @@ class DesktopMonitor:
                 continue
             if rising_view:
                 if show_early_rocket:
-                    tags = ("rarity_early_rocket",)
+                    # Keep the rarity colour AND mark the row as an Early
+                    # Rocket with a background tint - never replace the
+                    # rarity tag, so rarity colours are not overridden.
+                    tags = (rarity_tag or "rarity_muted", "rarity_early_rocket")
                 else:
                     tags = (rarity_tag or "rarity_muted",)
             else:
