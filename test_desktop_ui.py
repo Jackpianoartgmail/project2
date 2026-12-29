@@ -1,7 +1,11 @@
+import atexit
+import shutil
+import tempfile
 import types
 import unittest
 
 import tkinter as tk
+from pathlib import Path
 from unittest.mock import patch
 
 from desktop_ui import (
@@ -21,6 +25,7 @@ from desktop_ui import (
     BackendClient,
     DesktopMonitor,
     HistoryStore,
+    cleanup_orphan_files,
     duration_text,
     HIT_SOUND_NAME,
     live_url,
@@ -789,6 +794,53 @@ class FetchedStreamGateTests(unittest.TestCase):
             {"streams": []}, error="boom", source=SOURCE_BUZZCAST
         )
         self.assertEqual(monitor._fetched_ids, last_good)
+
+
+class OrphanFileCleanupTests(unittest.TestCase):
+    """Crashed-run backend binaries must be swept, not accumulated."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="gotiktoklive-cleanup-")
+        self.dir = Path(self.tmp)
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def _mk(self, name):
+        p = self.dir / name
+        p.write_bytes(b"x")
+        return p
+
+    def test_removes_orphan_exe_and_log_for_other_pids(self):
+        # Files named with a PID other than the current process are
+        # orphans from crashed runs and must be deleted.
+        orphan_exe = self._mk("gotiktoklive-ui-12345.exe")
+        orphan_log = self._mk("desktop-backend-12345.log")
+        cleanup_orphan_files(self.dir, current_pid=999999)
+        self.assertFalse(orphan_exe.exists())
+        self.assertFalse(orphan_log.exists())
+
+    def test_keeps_current_pid_files(self):
+        # The file we are about to rebuild (current PID) must survive.
+        mine = self._mk("gotiktoklive-ui-999999.exe")
+        cleanup_orphan_files(self.dir, current_pid=999999)
+        self.assertTrue(mine.exists())
+
+    def test_ignores_unrelated_files(self):
+        # Non-backend files (DB, sounds, etc.) are never touched.
+        keep_db = self._mk("history.sqlite3")
+        keep_sound = self._mk("friend.mp3")
+        keep_exe_other_shape = self._mk("gotiktoklive-ui-notapid.exe")
+        cleanup_orphan_files(self.dir, current_pid=1)
+        self.assertTrue(keep_db.exists())
+        self.assertTrue(keep_sound.exists())
+        self.assertTrue(keep_exe_other_shape.exists())
+
+    def test_backend_client_registers_atexit_close(self):
+        # BackendClient registers close() with atexit so a forced kill
+        # still unlinks the exe/log instead of orphaning them.
+        before = atexit._ncallbacks()
+        client = BackendClient(str(self.dir))
+        after = atexit._ncallbacks()
+        self.assertEqual(after, before + 1)
 
 
 class DiagnosticsTests(unittest.TestCase):

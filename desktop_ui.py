@@ -1,3 +1,4 @@
+import atexit
 import json
 import math
 import os
@@ -491,6 +492,42 @@ def app_data_directory():
         directory = Path.home() / "AppData" / "Local" / "gotiktoklive" / "desktop"
     directory.mkdir(parents=True, exist_ok=True)
     return directory
+
+
+def cleanup_orphan_files(directory, current_pid=None):
+    """Delete backend exe/log files left behind by crashed runs.
+
+    The Go feed service binary and its log are named with the PID of
+    the process that built them (gotiktoklive-ui-<pid>.exe and
+    desktop-backend-<pid>.log). On a clean window close, close() unlinks
+    them, but a crash or forced kill skips that cleanup and orphans the
+    files. Sweep the directory for any such files whose embedded PID is
+    not the current process, reclaiming the space from prior crashes.
+    Files belonging to the current PID (about to be rebuilt) are kept.
+    """
+    current_pid = os.getpid() if current_pid is None else current_pid
+    patterns = (
+        ("gotiktoklive-ui-", ".exe"),
+        ("desktop-backend-", ".log"),
+    )
+    directory = Path(directory)
+    if not directory.is_dir():
+        return
+    for entry in directory.iterdir():
+        if not entry.is_file():
+            continue
+        for prefix, suffix in patterns:
+            if entry.name.startswith(prefix) and entry.name.endswith(suffix):
+                pid_part = entry.name[len(prefix):-len(suffix)]
+                if not pid_part.isdigit():
+                    continue
+                if int(pid_part) == current_pid:
+                    continue
+                try:
+                    entry.unlink()
+                except OSError:
+                    pass
+                break
 def optional_int(value):
     try:
         return None if value is None or value == "" else max(0, int(value))
@@ -1359,6 +1396,11 @@ class BackendClient:
         self.log_path = None
         self.log_file = None
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        # Safety net: if the process is killed or exits without a clean
+        # window close, atexit still stops the backend subprocess and
+        # unlinks its exe/log so they do not accumulate. close() is
+        # idempotent, so this is safe alongside an explicit close().
+        atexit.register(self.close)
 
     def connect(self):
         existing = os.environ.get("GOTIKTOKLIVE_API", "http://127.0.0.1:8080").rstrip("/")
@@ -1368,6 +1410,9 @@ class BackendClient:
 
         go = find_go_executable()
         directory = app_data_directory()
+        # Clear exe/log files orphaned by previous crashed runs before
+        # writing the new PID-named binary.
+        cleanup_orphan_files(directory)
         self.binary_path = directory / f"gotiktoklive-ui-{os.getpid()}.exe"
         build = subprocess.run(
             [go, "build", "-o", str(self.binary_path), "./cmd/ui"],
