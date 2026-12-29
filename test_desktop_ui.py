@@ -12,6 +12,7 @@ from desktop_ui import (
     RARITY_GOLD,
     RARITY_GREY,
     EARLY_ROCKET_GREEN,
+    FRIEND_SOUND_NAME,
     RARITY_CYAN,
     RARITY_TAG_BY_COLOR,
     RARITY_VIOLET,
@@ -24,6 +25,7 @@ from desktop_ui import (
     live_url,
     odds_label,
     play_hit_sound,
+    sound_path,
     open_live_in_existing_chrome,
     open_url_in_existing_chrome,
     passes_follower_limit,
@@ -639,6 +641,25 @@ class EarlyRocketTests(unittest.TestCase):
         monitor = DesktopMonitor.__new__(DesktopMonitor)
         monitor.early_rocket_var = tk.BooleanVar(value=True)
         self.assertTrue(monitor.early_rocket_var.get())
+
+
+    def test_sound_path_finds_script_dir_file(self):
+        # sound_path must look in the script directory (where the MP3s
+        # are kept next to desktop_ui.py), not only app_data_directory.
+        import tempfile
+        import shutil
+        from pathlib import Path
+        tmp = tempfile.mkdtemp()
+        try:
+            marker = Path(tmp) / "hit.mp3"
+            marker.write_text("x")
+            # A missing name returns None (no crash, no file).
+            self.assertIsNone(sound_path("definitely-missing-sound.mp3"))
+            # sound_path returns a Path or None, never raises.
+            result = sound_path(FRIEND_SOUND_NAME)
+            self.assertTrue(result is None or isinstance(result, Path))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

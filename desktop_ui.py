@@ -294,13 +294,27 @@ def live_url(handle):
     return f"https://www.tiktok.com/@{urllib.parse.quote(handle, safe='')}/live"
 
 
+def sound_path(name):
+    """Resolve a sound file by name.
+
+    Looks in the script directory first (the project folder next to
+    desktop_ui.py, where the MP3 files are kept), then falls back to
+    app_data_directory(). Returns the first existing path, or None.
+    """
+    script_dir = Path(__file__).resolve().parent
+    for directory in (script_dir, app_data_directory()):
+        candidate = directory / name
+        if candidate.exists():
+            return candidate
+    return None
+
 def play_friend_sound():
     """Play the friend-online notification sound. Best-effort, never raises."""
     if winsound is None:
         return
-    path = app_data_directory() / FRIEND_SOUND_NAME
+    path = sound_path(FRIEND_SOUND_NAME)
     try:
-        if not path.exists():
+        if not path:
             return
         winsound.PlaySound(str(path), winsound.SND_FILENAME)
     except (OSError, RuntimeError, ValueError):
@@ -310,9 +324,9 @@ def play_hit_sound():
     """Play the rarity top-dweller (cyan) hit sound. Best-effort, never raises."""
     if winsound is None:
         return
-    path = app_data_directory() / HIT_SOUND_NAME
+    path = sound_path(HIT_SOUND_NAME)
     try:
-        if not path.exists():
+        if not path:
             return
         winsound.PlaySound(str(path), winsound.SND_FILENAME)
     except (OSError, RuntimeError, ValueError):
