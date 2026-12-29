@@ -1,4 +1,5 @@
 import types
+from pathlib import Path
 import unittest
 
 import tkinter as tk
@@ -15,7 +16,9 @@ from desktop_ui import (
     FRIEND_SOUND_NAME,
     RARITY_CYAN,
     RARITY_TAG_BY_COLOR,
+    rising_row_included,
     RARITY_VIOLET,
+    VIEW_RISING,
     SOURCE_BUZZCAST,
     BackendClient,
     DesktopMonitor,
@@ -36,6 +39,51 @@ from desktop_ui import (
     stream_room,
     viewer_band,
 )
+
+
+class _TreeProbe:
+    """Capture row and per-column tags without requiring a display server."""
+    def __init__(self):
+        self.rows = set()
+        self.inserted = {}
+        self.cell_tags = {}
+        self.selection = set()
+        self.columns = ("creator", "rarity", "viewers", "duration",
+                        "followers", "change", "vpm")
+
+    def selection(self):
+        return tuple(self.selection)
+
+    def yview(self):
+        return (0, 1)
+
+    def yview_moveto(self, position):
+        pass
+
+    def get_children(self):
+        return tuple(self.rows)
+
+    def delete(self, item):
+        self.rows.remove(item)
+
+    def selection_set(self, items):
+        self.selection.update(items)
+
+    def update_idletasks(self):
+        pass
+
+    def configure(self, **kwargs):
+        pass
+
+    def insert(self, parent, where, iid, values, tags):
+        self.rows.add(iid)
+        self.inserted[iid] = {"values": values, "tags": tags}
+
+    def set(self, iid, column, tag):
+        index = self.columns.index(column)
+        self.cell_tags[iid] = self.cell_tags.get(iid, [None] * len(self.columns))
+        self.cell_tags[iid][index] = tag
+        self.cell_tags[iid] = tuple(self.cell_tags[iid])
 
 
 class DesktopUITests(unittest.TestCase):
@@ -609,31 +657,11 @@ class EarlyRocketTests(unittest.TestCase):
         finally:
             os.unlink(tmp.name)
 
-    def test_early_rocket_bypasses_gold_plus_predicate(self):
-        # Mirrors the predicate in render_streams. A stream is hidden by
-        # the Gold+ filter (blue/grey) unless it is an Early Rocket AND
-        # the Early Rockets checkbox is on (which bypasses the filter).
-        RARITY_BLUE = "#53c8ff"
-        RARITY_GREY = "#b7bac4"
-
-        def hidden_by_gold_plus(colour, is_early_rocket, gold_plus_on, early_rocket_on):
-            show_early_rocket = early_rocket_on and is_early_rocket
-            return (
-                gold_plus_on
-                and not show_early_rocket
-                and (colour is None or colour in (RARITY_BLUE, RARITY_GREY))
-            )
-
-        # Blue band, Early Rocket, both on -> shown (bypassed)
-        self.assertFalse(hidden_by_gold_plus(RARITY_BLUE, True, True, True))
-        # Grey band, Early Rocket, both on -> shown (bypassed)
-        self.assertFalse(hidden_by_gold_plus(RARITY_GREY, True, True, True))
-        # Blue band, not Early Rocket, Gold+ on -> hidden
-        self.assertTrue(hidden_by_gold_plus(RARITY_BLUE, False, True, True))
-        # Blue band, Early Rocket, Gold+ on, Early Rocket off -> hidden
-        self.assertTrue(hidden_by_gold_plus(RARITY_BLUE, True, True, False))
-        # Blue band, Early Rocket, Gold+ off -> not hidden (filter inactive)
-        self.assertFalse(hidden_by_gold_plus(RARITY_BLUE, True, False, True))
+    def test_early_rocket_keeps_gold_plus_filtering(self):
+        for alert_type in ("Early Rocket", "Hot Now"):
+            monitor = self._render_probe(alert_type, 99, 9, trend=0)
+            DesktopMonitor.render_streams(monitor)
+            self.assertEqual(monitor.tree.rows, set())
 
     def test_early_rocket_var_default_on(self):
         # The Early Rockets checkbox defaults to on so Early Rockets
@@ -643,12 +671,62 @@ class EarlyRocketTests(unittest.TestCase):
         self.assertTrue(monitor.early_rocket_var.get())
 
 
+    def test_fixed_threshold_rocket_does_not_expand_the_rising_filter(self):
+        row = {"alert_type": "Early Rocket", "reason": "200 viewers at 4.0 min (fixed threshold)"}
+        self.assertFalse(rising_row_included(row, 0, 0.5))
+        self.assertFalse(rising_row_included(row, 0, None))
+
+    def test_supported_rocket_keeps_existing_inclusion_rules(self):
+        for row, trend, score in (
+            ({"alert_type": "Early Rocket", "reason": "audience 1 in 20 at 5.0 min"}, 0, 0.5),
+            ({"alert_type": "Early Rocket", "reason": "200 viewers at 4.0 min (fixed threshold)"}, 11, 0.5),
+            ({"alert_type": "Early Rocket", "reason": "200 viewers at 4.0 min (fixed threshold)"}, 0, 1.0),
+            ({"alert_type": "Hot Now", "reason": "audience 1 in 20 at 5.0 min"}, 0, 0.5),
+        ):
+            with self.subTest(row=row, trend=trend, score=score):
+                self.assertTrue(rising_row_included(row, trend, score))
+
+    @staticmethod
+    def _render_probe(alert_type, support, exceeding, trend=0):
+        monitor = DesktopMonitor.__new__(DesktopMonitor)
+        monitor.view_var = tk.StringVar(value=VIEW_RISING)
+        monitor.top_rarity_filter_var = tk.BooleanVar(value=True)
+        monitor.early_rocket_var = tk.BooleanVar(value=True)
+        monitor.max_followers_var = tk.StringVar(value="0")
+        monitor.streams = [{"room_id": "test-rocket", "viewer_count": 200,
+                            "follower_count": 1000, "start_time": 1798480366000}]
+        monitor.rows = {"test-rocket": {
+            "alert_type": alert_type, "reason": "audience 1 in 20 at 5.0 min",
+            "features": {"delta_1m": 30, "trend_vpm": trend},
+            "assessment": {"level": {"support": support, "exceeding": exceeding}},
+        }}
+        monitor.current_source = SOURCE_BUZZCAST
+        monitor.blacklist_var = tk.BooleanVar(value=True)
+        monitor.cutoff_var = tk.BooleanVar(value=False)
+        monitor.purge_down_threshold_var = tk.StringVar(value="2")
+        monitor.down_strikes = {}
+        monitor.blocked_keys_cache = set()
+        monitor.visible_rooms = {}
+        monitor.tree = _TreeProbe()
+        return monitor
+
+    def test_rocket_creator_does_not_override_cyan_rarity(self):
+        monitor = self._render_probe("Early Rocket", 4999, 9)
+        DesktopMonitor.render_streams(monitor)
+        item = "buzzcast-test-rocket"
+        self.assertEqual(monitor.tree.rows, {item})
+        self.assertEqual(monitor.tree.inserted[item]["tags"], ("rarity_cyan",))
+        self.assertEqual(monitor.tree.cell_tags[item],
+                         ("early_rocket", "rarity_muted", "rarity_cyan",
+                          "rarity_cyan", "rarity_cyan", "rarity_cyan", "rarity_cyan"))
+        self.assertNotEqual(monitor.tree.cell_tags[item][2], "early_rocket")
+
+
     def test_sound_path_finds_script_dir_file(self):
         # sound_path must look in the script directory (where the MP3s
         # are kept next to desktop_ui.py), not only app_data_directory.
         import tempfile
         import shutil
-        from pathlib import Path
         tmp = tempfile.mkdtemp()
         try:
             marker = Path(tmp) / "hit.mp3"

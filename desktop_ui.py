@@ -69,7 +69,8 @@ RARITY_CYAN = "#2fd4e0"
 # Green for Early Rocket streams shown via the Early Rocket checkbox.
 # An Early Rocket is an alert type: a young stream (age <= 10 min) that
 # hits viewer thresholds with rare signals. These are pulled into the
-# main Rising UI and coloured green regardless of their rarity band.
+# main Rising UI. Their creator names are green; the rarity column
+# keeps its own colour.
 EARLY_ROCKET_GREEN = "#5fe37a"
 # Maps each rarity colour to the Treeview tag name that carries it.
 # rarity_band() returns a colour; the tag applied to a row must be the
@@ -557,6 +558,15 @@ def rarity_band(support, exceeding, growth):
     if odds >= 10:
         return RARITY_BLUE
     return RARITY_GREY
+
+
+def rising_row_included(row, trend, rarity_score):
+    """Use one inclusion rule for ordering and rendering Early Rocket rows."""
+    if not row:
+        return False
+    alerted = bool(row.get("reason")) and not row["reason"].endswith("viewers (fixed threshold)")
+    rarity_included = rarity_score is not None and rarity_score >= 1.0
+    return alerted or (trend or 0) > 0 or rarity_included
 
 
 def rarity_tooltip(result, label):
@@ -1642,7 +1652,7 @@ class DesktopMonitor:
         self.tree.tag_configure("high", foreground="#ffc857")
         self.tree.tag_configure("top", foreground="#ff718a")
         self.tree.tag_configure("up", foreground="#5fe37a")
-        self.tree.tag_configure("rarity_early_rocket", foreground=EARLY_ROCKET_GREEN)
+        self.tree.tag_configure("early_rocket", foreground=EARLY_ROCKET_GREEN)
         self.tree.tag_configure("down", foreground="#ff6b6b")
         for _band, _col in (("rarity_muted", RARITY_GREY), ("rarity_blue", RARITY_BLUE),
                             ("rarity_gold", RARITY_GOLD), ("rarity_cyan", RARITY_CYAN),
@@ -1903,12 +1913,11 @@ class DesktopMonitor:
                     _e = rarity.get("exceeding", 0)
                     if _s >= MIN_SUPPORT:
                         rarity_score = math.log10((_s + 1) / (_e + 1))
-                alerted = bool(row["reason"]) and not row["reason"].endswith("viewers (fixed threshold)")
-                # Early Rockets always rank in (even provisional/fixed-threshold
-                # ones), so they reach the display loop for the green tag.
-                is_early_rocket = row.get("alert_type") == "Early Rocket"
-                if alerted or is_early_rocket or trend > 0 or (rarity_score or 0) >= 1.0:
-                    ranked.append(((alerted or is_early_rocket, rarity_score or 0, trend), stream))
+                included = rising_row_included(row, trend, rarity_score)
+                if included:
+                    rank = (row.get("alert_type") == "Early Rocket",
+                            rarity_score or 0, trend)
+                    ranked.append((rank, stream))
             ordered = [stream for _, stream in sorted(ranked, key=lambda entry: entry[0], reverse=True)]
         now = time.time()
         top3_ids = {id(s) for s in ordered[:3]} if (rising_view and self.cutoff_var.get()) else None
@@ -1965,20 +1974,19 @@ class DesktopMonitor:
                         rarity_band_colour,
                         "rarity_muted",
                     )
-            # Early Rocket flag: a young stream (age <= 10 min) that hit
-            # viewer thresholds with rare signals. When the Early Rockets
-            # checkbox is on, these are shown in the Rising UI (bypassing
-            # the Gold+ filter) and coloured green.
-            is_early_rocket = bool(row) and row.get("alert_type") == "Early Rocket"
-            show_early_rocket = rising_view and self.early_rocket_var.get() and is_early_rocket
-            # Gold+ filter: in the Rising view, hide streams whose rarity
-            # band is blue or grey (below gold). They are still recorded
-            # for data - this only gates UI display. Early Rockets bypass
-            # the filter when the Early Rockets checkbox is on.
+            # Early Rocket highlighting is green only on the LIVE column. The
+            # rarity column and every other cell keep their existing colours.
+            show_early_rocket = (rising_view and self.early_rocket_var.get()
+                                 and bool(row) and row.get("alert_type") == "Early Rocket")
+            rarity_score = (math.log10((rarity["support"] + 1) / (rarity.get("exceeding", 0) + 1))
+                            if rarity is not None and rarity["support"] >= MIN_SUPPORT else None)
+            if rising_view and not rising_row_included(row, trend, rarity_score):
+                continue
+            # Gold+ filtering applies to Early Rockets too. Their green creator
+            # highlight never overrides the rarity column's configured colour.
             if (
                 rising_view
                 and self.top_rarity_filter_var.get()
-                and not show_early_rocket
                 and (rarity_band_colour is None or rarity_band_colour in (RARITY_BLUE, RARITY_GREY))
             ):
                 continue
@@ -1987,13 +1995,13 @@ class DesktopMonitor:
             iid = ("buzzcast-" if source == SOURCE_BUZZCAST else "tiktok-") + identifier
             if iid in self.visible_rooms:
                 continue
-            if rising_view:
-                if show_early_rocket:
-                    tags = ("rarity_early_rocket",)
-                else:
-                    tags = (rarity_tag or "rarity_muted",)
-            else:
-                tags = (viewer_band(viewers),)
+            tags = (rarity_tag or "rarity_muted",) if rising_view else (viewer_band(viewers),)
+            cell_tags = ()
+            if show_early_rocket:
+                rarity_cells = ("rarity_muted", rarity_tag, rarity_tag, rarity_tag, rarity_tag, rarity_tag)
+                cell_tags = ("early_rocket",) + tuple(
+                    tag or "early_rocket" for tag in rarity_cells
+                )
             v_arrow = ""
             if delta is not None:
                 if delta > 0:
@@ -2023,6 +2031,8 @@ class DesktopMonitor:
                 ),
                 tags=tags,
             )
+            for column, cell_tag in enumerate(cell_tags, start=1):
+                self.tree.set(iid, self.tree["columns"][column], cell_tag)
             self.visible_rooms[iid] = room
         kept = [item for item in selected if item in self.visible_rooms]
         if kept:
